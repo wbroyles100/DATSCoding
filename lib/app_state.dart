@@ -8,6 +8,7 @@ import 'core/agent.dart';
 import 'core/claude_chat.dart';
 import 'core/claude_program.dart';
 import 'core/db/database.dart';
+import 'core/images.dart';
 import 'core/lm_client.dart';
 import 'core/memory.dart';
 import 'core/settings.dart';
@@ -18,7 +19,31 @@ enum Link { checking, online, offline }
 /// A file open in the editor.
 class OpenFile {
   OpenFile(this.path, this.disk) : text = disk.text;
+
+  /// A picture, which is only shown.
+  OpenFile.image(this.path, File file)
+      : disk = TextFile(''),
+        text = '' {
+    _readImage(file);
+  }
   final String path;
+
+  /// The picture, if this is one.
+  Uint8List? image;
+  (DateTime, int)? _seen;
+
+  void _readImage(File file) {
+    final s = file.statSync();
+    if (s.type != FileSystemEntityType.file) {
+      throw ToolError('No file at "$path".');
+    }
+    if (_seen == (s.modified, s.size)) return;
+    if (s.size > maxImageBytes) {
+      throw ToolError('"$path" is larger than 40 MB, so it cannot be opened.');
+    }
+    image = file.readAsBytesSync();
+    _seen = (s.modified, s.size);
+  }
 
   /// What was on disk when it was last read or saved.
   TextFile disk;
@@ -152,6 +177,36 @@ class AppState extends ChangeNotifier {
     return null;
   }
 
+  /// Adds a folder to the project, for its files and its chats. Returns a
+  /// message when that is not possible.
+  String? addFolder(String folder) {
+    if (chats.any((c) => c.busy)) return 'Stop the current work first.';
+    try {
+      workspace!.add(folder);
+    } on ToolError catch (e) {
+      return e.message;
+    }
+    _saveTabs();
+    filesChanged();
+    return null;
+  }
+
+  /// Takes an added folder off the list. Nothing is deleted.
+  String? removeFolder(String name) {
+    if (chats.any((c) => c.busy)) return 'Stop the current work first.';
+    for (final f in [...files]) {
+      if (f.path.startsWith('$name:/')) _remove(f);
+    }
+    workspace!.remove(name);
+    _saveTabs();
+    filesChanged();
+    return null;
+  }
+
+  /// Added folders that could not be opened this time, such as one on a drive
+  /// that is not connected. They stay on the list.
+  List<String> _away = const [];
+
   File? _chatFile(String name) =>
       dataDir == null ? null : File(p.join(dataDir!.path, name));
 
@@ -194,6 +249,7 @@ class AppState extends ChangeNotifier {
     chats.clear();
     _chatFiles.clear();
     chat = null;
+    _away = const [];
     final key = _key(workspace!.root);
     var active = 0;
     String? database;
@@ -203,6 +259,15 @@ class AppState extends ChangeNotifier {
         database = Databases.none; // If the file cannot be read.
         final j = jsonDecode(f.readAsStringSync()) as Map;
         database = j['database'] as String?;
+        final away = <String>[];
+        for (final a in (j['added'] as List?) ?? const []) {
+          try {
+            workspace!.add('$a');
+          } on ToolError {
+            away.add('$a');
+          }
+        }
+        _away = away;
         final own = RegExp('^${RegExp.escape(key)}(-\\d+)?\\.json\$');
         for (final t in j['tabs'] as List) {
           final file = t['file'] as String;
@@ -259,6 +324,7 @@ class AppState extends ChangeNotifier {
               'folder': workspace!.root,
               'active': chats.indexOf(chat!),
               'database': databases?.choice,
+              'added': [...workspace!.added.values, ..._away],
               'tabs': [
                 for (final c in chats) {'kind': c.kind, 'file': _chatFiles[c]},
               ],
@@ -298,7 +364,11 @@ class AppState extends ChangeNotifier {
     _saveTabs();
     try {
       final f = file == null ? null : _chatFile(file);
-      if (f != null && f.existsSync()) f.deleteSync();
+      if (f != null) {
+        if (f.existsSync()) f.deleteSync();
+        final images = imagesOf(f);
+        if (images.existsSync()) images.deleteSync(recursive: true);
+      }
     } on FileSystemException catch (e) {
       debugPrint('Could not delete the chat: $e');
     }
@@ -334,6 +404,10 @@ class AppState extends ChangeNotifier {
     revision++;
     for (final f in [...files]) {
       try {
+        if (f.image != null) {
+          f._readImage(File(workspace!.resolve(f.path)));
+          continue;
+        }
         final now = workspace!.readIfExists(f.path);
         if (now?.text == f.text) {
           f.disk = now!;
@@ -362,7 +436,9 @@ class AppState extends ChangeNotifier {
       }
     }
     try {
-      file = OpenFile(path, workspace!.readText(path));
+      file = isImagePath(path)
+          ? OpenFile.image(path, File(workspace!.resolve(path)))
+          : OpenFile(path, workspace!.readText(path));
       files.add(file!);
       notifyListeners();
       return null;

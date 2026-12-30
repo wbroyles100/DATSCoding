@@ -8,6 +8,7 @@ import 'code_language.dart';
 import 'code_text.dart';
 import 'code_view.dart';
 import 'common.dart';
+import 'image_view.dart';
 import 'tab_strip.dart';
 import 'theme.dart';
 
@@ -47,7 +48,7 @@ class Editor extends StatelessWidget {
             onSelect: onSelect,
             onClose: onClose,
           )),
-          TextButton(
+          if (active.image == null) TextButton(
               onPressed: active.dirty ? onSave : null,
               child: const Text('Save')),
         ])),
@@ -66,8 +67,10 @@ class Editor extends StatelessWidget {
                 enabled: f == active,
                 child: ExcludeFocus(
                   excluding: f != active,
-                  child: _FileView(state, f,
-                      active: f == active, focusRequest: focusRequest),
+                  child: f.image != null
+                      ? ImageView(f.image!)
+                      : _FileView(state, f,
+                          active: f == active, focusRequest: focusRequest),
                 ),
               ),
             ),

@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dats_coding/app_state.dart';
 import 'package:dats_coding/core/agent.dart';
+import 'package:dats_coding/core/images.dart';
 import 'package:dats_coding/core/settings.dart';
 import 'package:dats_coding/core/workspace.dart';
 import 'package:dats_coding/main.dart';
@@ -34,7 +35,8 @@ class StubChat extends ChatSession {
   @override
   ChatBlock? block;
   @override
-  Future<void> send(String text) async => items.add(UserItem(text));
+  Future<void> send(String text, {List<ChatImage> images = const []}) async =>
+      items.add(UserItem(text, images));
   @override
   Future<void> resume() async {}
   @override

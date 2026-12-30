@@ -7,9 +7,15 @@ import '../app_state.dart';
 import '../core/workspace.dart';
 
 class FileTree extends StatefulWidget {
-  const FileTree(this.state, {required this.onOpen, super.key});
+  const FileTree(this.state,
+      {required this.onOpen,
+      required this.onAddFolder,
+      required this.onRemoveFolder,
+      super.key});
   final AppState state;
   final void Function(String path) onOpen;
+  final VoidCallback onAddFolder;
+  final void Function(String name) onRemoveFolder;
 
   @override
   State<FileTree> createState() => _FileTreeState();
@@ -18,6 +24,9 @@ class FileTree extends StatefulWidget {
 class _FileTreeState extends State<FileTree> {
   final Set<String> _open = {};
   List<(FileSystemEntity, int)> _rows = [];
+
+  /// Added folders that are folded up. A new one shows its files.
+  final Set<String> _folded = {};
   int _revision = -1;
   String? _root;
 
@@ -36,6 +45,47 @@ class _FileTreeState extends State<FileTree> {
     }
 
     walk(ws.root, 0);
+    for (final root in ws.added.values) {
+      _rows.add((Directory(root), -1));
+      if (!_folded.contains(root)) walk(root, 0);
+    }
+  }
+
+  /// The line of a folder that was added to the project.
+  Widget _added(BuildContext context, Workspace ws, String root) {
+    final name =
+        ws.added.entries.firstWhere((a) => a.value == root).key;
+    return Tooltip(
+      message: root,
+      waitDuration: const Duration(milliseconds: 500),
+      child: InkWell(
+        onTap: () => setState(() {
+          if (!_folded.remove(root)) _folded.add(root);
+          _read();
+        }),
+        child: Padding(
+          padding: const EdgeInsets.only(left: 8, right: 4),
+          child: Row(children: [
+            Icon(
+                _folded.contains(root) ? Icons.chevron_right : Icons.expand_more,
+                size: 16),
+            const SizedBox(width: 6),
+            Expanded(
+                child: Text(name,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleSmall)),
+            IconButton(
+                tooltip: 'Remove from project (stays on disk)',
+                iconSize: 14,
+                padding: EdgeInsets.zero,
+                constraints:
+                    const BoxConstraints.tightFor(width: 24, height: 24),
+                onPressed: () => widget.onRemoveFolder(name),
+                icon: const Icon(Icons.close)),
+          ]),
+        ),
+      ),
+    );
   }
 
   @override
@@ -54,11 +104,21 @@ class _FileTreeState extends State<FileTree> {
                 child: Text(ws.name,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleSmall)),
-            IconButton(
-                tooltip: 'Refresh files',
-                iconSize: 18,
-                onPressed: state.filesChanged,
-                icon: const Icon(Icons.refresh)),
+            MenuAnchor(
+              menuChildren: [
+                MenuItemButton(
+                    onPressed: state.filesChanged,
+                    child: const Text('Refresh files')),
+                MenuItemButton(
+                    onPressed: widget.onAddFolder,
+                    child: const Text('Add folder to project…')),
+              ],
+              builder: (context, menu, _) => IconButton(
+                  tooltip: 'Project',
+                  iconSize: 18,
+                  onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+                  icon: const Icon(Icons.more_vert)),
+            ),
           ]),
         ),
         Expanded(
@@ -72,6 +132,7 @@ class _FileTreeState extends State<FileTree> {
                   itemExtent: 26,
                   itemBuilder: (context, i) {
                     final (e, depth) = _rows[i];
+                    if (depth < 0) return _added(context, ws, e.path);
                     final isDir = e is Directory;
                     final name = p.basename(e.path);
                     final path = ws.relative(e.path);

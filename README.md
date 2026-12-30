@@ -7,6 +7,8 @@ LM Studio, or Claude through your own Claude Code. It has chats, a file list,
 and a code editor in one window, and chats can query your databases. With a local
 model it needs no internet.
 
+The [changelog](CHANGELOG.md) says what is new in each version.
+
 ## Start
 
 You need 64-bit Windows and [LM Studio](https://lmstudio.ai) 0.4 or newer, on
@@ -28,13 +30,22 @@ work at the same time in the same folder. Dots on a tab mean that the chat is
 working, and a hand means that it waits for your answer. The tabs come back when
 you open the folder again. Closing a tab removes the chat from the app.
 
+**Images:** paste them, drop them on the window, or use the button in the message
+box. That works in Claude chats, and in local ones if LM Studio says that the
+model has vision. Large ones are made smaller first. A message can have 10.
+
 ### Local model
 
-- It can list, read, and search the open folder, change files, and run commands.
-  Its file tools cannot leave the folder or change `.git`.
+- It can list, read, and search the project, change files, and run commands. Its
+  file tools cannot leave the project's folders or change `.git`.
 - **Undo** on a change puts the file back, if nothing has changed it since. It is
   gone after the app restarts.
-- Commands run in Windows PowerShell and are stopped after 5 minutes.
+- Commands run in Windows PowerShell and are stopped after 5 minutes, builds and
+  tests after 30. The time for builds is in **Settings**.
+- A server or `flutter run` can keep running while you chat. Each one has a line
+  with **Stop** above the message box. The model can read its output and send it
+  text, such as `r` for a hot reload. A chat can have 4. They end when you close
+  the chat or the app.
 - It pauses after 40 steps and offers **Continue**. In a long chat, the oldest
   parts are shortened or left out to fit the context.
 - It gets the first 6000 characters of `AGENTS.md` in the open folder, or of
@@ -53,13 +64,29 @@ needs an internet connection and Claude Code:
 Good to know:
 
 - Your messages and the files Claude reads go to Anthropic.
-- Claude Code decides when to ask. It runs harmless commands that only read, and
-  anything your own Claude Code settings allow, without asking.
+- The choice below the message box says how much Claude asks in this chat:
+  - **Ask first:** before changes and commands. New chats start with this. Claude
+    Code still runs harmless commands that only read, and anything your own Claude
+    Code settings allow, without asking.
+  - **Automatic:** Claude Code decides what is safe and does it.
+  - **Plan:** Claude only looks, then shows a plan. After **Start work** it asks
+    first again.
+- The app's own rules for databases, the memory, and Claude's settings in the
+  project hold in all three.
+- Questions about web searches, pages, and reading in another folder can be
+  allowed for the rest of the chat.
 - There is no **Undo** for Claude's file changes.
 - The app does not use a Claude Code that is set up with an API key or another
   provider.
 - If a project has Claude Code settings that can start programs, the app asks
   whether you trust it.
+
+## A second folder
+
+If your app and its web API are in two folders, open one, then choose **Add folder
+to project…** in the menu above the file list. Chats can then work in both. The app
+remembers it for this project. The cross beside an added folder takes it off the
+list; nothing is deleted.
 
 ## What asks first
 
@@ -70,7 +97,7 @@ reach outside the open folder.
 Two switches under the message box turn questions off, for all chats. Both are
 off at first.
 
-- **Apply edits without asking** covers file changes in the open folder. Claude's
+- **Apply edits without asking** covers file changes in the project. Claude's
   changes in `.git`, `.claude`, and `.mcp.json` still ask.
 - **Run build commands without asking** covers the command list in **Settings**.
 
@@ -79,12 +106,14 @@ off at first.
 
 ### The command list
 
-It starts with the usual `flutter`, `dart`, `dotnet`, and `msbuild` commands.
+It starts with the usual `flutter`, `dart`, `dotnet`, and `msbuild` commands, and
+with `git status`, `git diff`, `git log`, and `adb devices`. Commands that send
+something out, change a phone or a database, or add packages are not on it.
 There are two kinds of lines:
 
 - `flutter test` also allows options after it. It still asks if the command is
-  combined with another one or reaches outside the open folder.
-- `= git status; git diff` allows exactly that text and nothing else. It is not
+  combined with another one or reaches outside the project.
+- `= git add .; git status` allows exactly that text and nothing else. It is not
   checked further, so it may combine commands or reach outside the folder.
 
 When a command is not on the list, **Run, and add to command list** adds it. The
@@ -180,6 +209,8 @@ changes keeps yours, and the app warns you before saving over the newer file.
   line, a file opens in a plain editor, so that typing stays fast. It has no
   colors, line numbers, folding, search, Ctrl+/, or Shift+Tab.
 - Only UTF-8 text files up to 2 MB can be opened.
+- **Images:** PNG, JPEG, GIF, WebP, BMP, and ICO files up to 40 MB are shown.
+  Ctrl+wheel zooms, and dragging moves.
 
 Drag the lines between the file list, chat, and editor to resize them.
 Double-click a line to reset it.
@@ -196,6 +227,7 @@ The gear at the top right.
 - **Claude Code program:** only if Claude chats cannot find it.
 - **Build commands that may run without asking:** the [command
   list](#the-command-list).
+- **Time limit for builds:** 30 minutes at first. For local chats only.
 - **Dark theme:** on at first. Off gives a light theme with a blue tint.
 
 ### LM Studio on another PC
@@ -233,7 +265,7 @@ Each PC has its own. To take the memory along, copy `memory.md`.
 | What | Where |
 | --- | --- |
 | Memory | `%APPDATA%\DATS Coding\memory.md` |
-| Chats and open chat tabs | `%APPDATA%\DATS Coding\chats` |
+| Chats, their images, and open tabs | `%APPDATA%\DATS Coding\chats` |
 | Database connections | `%APPDATA%\DATS Coding\databases.json` |
 | Settings | `%APPDATA%\DATS Coding\settings.json` |
 
@@ -283,6 +315,9 @@ SqlLocalDB stop dats_coding_test
 SqlLocalDB delete dats_coding_test
 ```
 
+For a new version, raise `version` in `pubspec.yaml` and add an entry to
+[`CHANGELOG.md`](CHANGELOG.md). A test checks that they match.
+
 ## Code
 
 - [`lib/main.dart`](lib/main.dart), [`lib/app_state.dart`](lib/app_state.dart):
@@ -290,8 +325,10 @@ SqlLocalDB delete dats_coding_test
 - [`lib/core`](lib/core): everything without a window
   - `agent.dart`, `lm_client.dart`, `tools.dart`: local chats
   - `claude_chat.dart`, `claude_program.dart`: Claude chats
-  - `workspace.dart`: access to the open folder
-  - `command.dart`, `build_commands.dart`: running commands, and the command list
+  - `workspace.dart`: access to the project's folders
+  - `command.dart`, `background.dart`, `build_commands.dart`: running commands, ones
+    that keep running, and the command list
+  - `images.dart`, `clipboard.dart`: images in chats
   - `memory.dart`, `settings.dart`, `settings_file.dart`: memory and settings
   - `old_data.dart`: brings the data over from the old name
   - [`db`](lib/core/db): databases. `sql_check.dart` decides what runs without
@@ -301,6 +338,7 @@ SqlLocalDB delete dats_coding_test
   - `home.dart`, `chat.dart`, `tool_card.dart`: the main window, chats, questions
   - `databases_dialog.dart`, `database_picker.dart`: the database connections, and
     the choice below the message box
+  - `image_view.dart`: the image viewer
   - `editor.dart` and `code_*.dart`: file tabs and the code editor, on top of the
     `flutter_code_editor` package
 - [`windows_single`](windows_single),

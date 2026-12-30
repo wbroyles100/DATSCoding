@@ -28,6 +28,9 @@ class Home extends StatefulWidget {
 class _HomeState extends State<Home> {
   AppState get state => widget.state;
   late final AppLifecycleListener _exit;
+
+  /// The Windows part of the app says here which files were dropped on it.
+  static const _drops = MethodChannel('dats_coding/drop');
   bool _asking = false;
   int _focusRequest = 0;
 
@@ -55,16 +58,32 @@ class _HomeState extends State<Home> {
                         child: const Text('OK')),
                   ]));
     });
+    _drops.setMethodCallHandler((call) async {
+      final chat = state.chat;
+      if (call.method != 'files' || chat == null || !mounted) return;
+      GlobalObjectKey<ChatPaneState>(chat)
+          .currentState
+          ?.addFiles((call.arguments as List).cast<String>());
+    });
     _exit = AppLifecycleListener(onExitRequested: () async {
       // A second click on the window's close button must not ask twice.
       if (_asking) return AppExitResponse.cancel;
       _asking = true;
       try {
         if (!await _mayDiscardAll()) return AppExitResponse.cancel;
-        if (state.chats.any((c) => c.busy) &&
+        final busy = state.chats.any((c) => c.busy);
+        final running = _running(state.chats);
+        if ((busy || running.isNotEmpty) &&
             (!mounted ||
-                !await confirm(context, 'Stop the running chats?',
-                    'A chat is still working.', 'Stop and close'))) {
+                !await confirm(
+                    context,
+                    busy ? 'Stop the running chats?' : 'Stop what is running?',
+                    [
+                      if (busy) 'A chat is still working.',
+                      if (running.isNotEmpty) running,
+                    ]
+                        .join('\n\n'),
+                    'Stop and close'))) {
           return AppExitResponse.cancel;
         }
       } finally {
@@ -77,8 +96,17 @@ class _HomeState extends State<Home> {
 
   @override
   void dispose() {
+    _drops.setMethodCallHandler(null);
     _exit.dispose();
     super.dispose();
+  }
+
+  /// Says which commands end when [chats] are closed. Empty if there are none.
+  static String _running(List<ChatSession> chats) {
+    final all = [for (final c in chats) ...c.running];
+    if (all.isEmpty) return '';
+    return '${all.length == 1 ? 'This is still running and will be stopped:' : 'These are still running and will be stopped:'}'
+        '\n${all.map((c) => c.command).join('\n')}';
   }
 
   /// Asks before the unsaved edits in every tab are lost.
@@ -100,8 +128,35 @@ class _HomeState extends State<Home> {
 
   Future<void> _openFolder(String dir) async {
     if (!mounted || !await _mayDiscardAll()) return;
+    final running = _running(state.chats);
+    if (running.isNotEmpty &&
+        (!mounted ||
+            !await confirm(
+                context, 'Stop what is running?', running, 'Stop and open'))) {
+      return;
+    }
     final error = await state.openFolder(dir);
     if (mounted) showMessage(context, error);
+  }
+
+  Future<void> _addFolder() async {
+    final dir = await getDirectoryPath(confirmButtonText: 'Add');
+    if (dir != null && mounted) showMessage(context, state.addFolder(dir));
+  }
+
+  Future<void> _removeFolder(String name) async {
+    final unsaved =
+        state.unsaved.where((f) => f.path.startsWith('$name:/')).toList();
+    if (unsaved.isNotEmpty &&
+        !await confirm(
+            context,
+            'Discard your edits?',
+            'These files have changes you have not saved:\n\n'
+                '${unsaved.map((f) => f.path).join('\n')}',
+            'Discard')) {
+      return;
+    }
+    if (mounted) showMessage(context, state.removeFolder(name));
   }
 
   void _focusEditor() => setState(() => _focusRequest++);
@@ -151,12 +206,14 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> _closeChat(ChatSession c) async {
-    if (c.busy || c.items.isNotEmpty) {
+    final running = _running([c]);
+    if (c.busy || c.items.isNotEmpty || running.isNotEmpty) {
       final go = await confirm(
           context,
           c.busy ? 'Stop and close this chat?' : 'Close this chat?',
           '"${c.title}" will be removed from the app. '
-              'Your files stay as they are.',
+              'Your files stay as they are.'
+              '${running.isEmpty ? '' : '\n\n$running'}',
           c.busy ? 'Stop and close' : 'Close chat');
       if (!go) return;
     }
@@ -445,7 +502,9 @@ class _HomeState extends State<Home> {
                   enabled: c == state.chat,
                   child: ExcludeFocus(
                     excluding: c != state.chat,
-                    child: ChatPane(state, c, active: c == state.chat),
+                    child: ChatPane(state, c,
+                        key: GlobalObjectKey<ChatPaneState>(c),
+                        active: c == state.chat),
                   ),
                 ),
               ),
@@ -466,7 +525,10 @@ class _HomeState extends State<Home> {
           SizedBox(
               width: panes.tree,
               child:
-                  Shade.panel(child: FileTree(state, onOpen: _openFile))),
+                  Shade.panel(child: FileTree(state,
+                      onOpen: _openFile,
+                      onAddFolder: _addFolder,
+                      onRemoveFolder: _removeFolder))),
           SplitHandle(
             key: const ValueKey('tree handle'),
             onStart: () => _dragFrom = panes.tree,

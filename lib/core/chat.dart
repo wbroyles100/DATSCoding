@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'background.dart';
+import 'images.dart';
 import 'memory.dart';
 import 'tools.dart';
 import 'workspace.dart';
@@ -9,8 +11,9 @@ import 'workspace.dart';
 sealed class ChatItem {}
 
 class UserItem extends ChatItem {
-  UserItem(this.text);
+  UserItem(this.text, [this.images = const []]);
   final String text;
+  final List<ChatImage> images;
 }
 
 class AssistantItem extends ChatItem {
@@ -31,7 +34,7 @@ enum ToolStatus { waiting, running, done, failed, declined }
 /// [listed] is once, and the command goes on the list of build commands.
 enum Approval { once, always, listed, declined }
 
-enum ToolKind { edit, command, question, database, other }
+enum ToolKind { edit, command, question, database, plan, other }
 
 /// Something the model asks the user, with answers to pick from.
 class Question {
@@ -46,7 +49,10 @@ class ToolItem extends ChatItem {
       : kind = kind ??
             switch (name) {
               'edit_file' || 'write_file' => ToolKind.edit,
-              'run_command' => ToolKind.command,
+              'run_command' ||
+              'start_command' ||
+              'send_input' =>
+                ToolKind.command,
               'list_databases' ||
               'describe_database' ||
               'query_database' =>
@@ -72,6 +78,9 @@ class ToolItem extends ChatItem {
 
   /// Whether "stop asking" can be offered for this step.
   bool canAlways = true;
+
+  /// What the button for that says, if it is not the usual text.
+  String? alwaysLabel;
   bool undone = false;
 
   /// It changes the memory, not a file of the project.
@@ -122,9 +131,16 @@ abstract class ChatSession extends ChangeNotifier {
   bool canUndo(ToolItem item) => false;
   ChatBlock? get block => null;
 
+  /// What this chat has started and still runs beside it.
+  List<BackgroundCommand> get running => const [];
+
   /// Finds out whether the chat can be used, when its tab is first shown.
   Future<void> prepare() async {}
-  Future<void> send(String text);
+  Future<void> send(String text, {List<ChatImage> images = const []});
+
+  /// Whether pictures can go with a message, and what to say if not.
+  bool get takesImages => false;
+  String get noImages => 'This chat does not take images.';
 
   /// Carries on after an error or a pause, without a new message.
   Future<void> resume();
@@ -138,6 +154,7 @@ abstract class ChatSession extends ChangeNotifier {
     for (final i in items) {
       if (i is! UserItem) continue;
       final line = i.text.trim().split('\n').first.trim();
+      if (line.isEmpty) return 'Image';
       return line.length > 40 ? '${line.substring(0, 40).trim()}…' : line;
     }
     return emptyTitle;

@@ -52,7 +52,13 @@ void main() {
   test('everything else asks, in either shell', () {
     final outside = p.join(tmp.path, 'x');
     for (final c in [
-      '', ' ', 'flutter', 'dir', 'git status',
+      '', ' ', 'flutter', 'dir', 'git push', 'git checkout x',
+      'git status --porcelain=v9 | x', 'git diff --output=x',
+      'git diff --output x', 'git diff --ext-diff', 'git diff --textconv',
+      'git log --output=x', 'git log -p --ext-diff', 'git -c a=b status',
+      'git diff --no-index a ../b', 'adb install x.apk', 'adb shell',
+      'curl x', 'dotnet ef database update',
+      'flutter pub add x', 'dart pub publish',
       // Not on the list, or only similar.
       'flutter run', 'dotnet run', 'dotnet watch', 'dotnet publish',
       'dart pub publish', 'dotnet nuget push a.nupkg', 'flutter builder',

@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dats_coding/core/build_commands.dart';
 import 'package:dats_coding/core/chat.dart';
 import 'package:dats_coding/core/claude_chat.dart';
 import 'package:dats_coding/core/claude_program.dart';
+import 'package:dats_coding/core/images.dart';
 import 'package:dats_coding/core/memory.dart';
 import 'package:dats_coding/core/settings.dart';
 import 'package:dats_coding/core/workspace.dart';
@@ -102,6 +104,218 @@ void main() {
 
   String lastText(ClaudeChat c) => c.items.whereType<AssistantItem>().last.text;
   NoticeItem notice(ClaudeChat c) => c.items.whereType<NoticeItem>().last;
+
+  Future<ToolItem> use(ClaudeChat c, String tool, Map input) async {
+    await c.send('use $tool ${jsonEncode(input)}');
+    return c.items.whereType<ToolItem>().last;
+  }
+
+  group('modes', () {
+    test('a new chat asks first, and each mode reaches Claude Code', () async {
+      final save = file('../chat.json');
+      final c = chat(save: save);
+      expect(c.mode, ClaudeMode.ask);
+      await c.setMode(ClaudeMode.auto);
+      final item = await use(c, 'Bash', {'command': 'x'});
+      expect(item.status, ToolStatus.done);
+      expect(item.approval, isNull);
+      List args() => log().lastWhere((l) => l['args'] != null)['args'];
+      expect(args(), containsAllInOrder(['--permission-mode', 'auto']));
+
+      // While it runs, and back again.
+      await c.setMode(ClaudeMode.ask);
+      expect(log().last['request']['mode'], 'default');
+      await answer(c, 'run', {'command': 'y'}, Approval.declined);
+      await c.setMode(ClaudeMode.plan);
+      c.close();
+
+      final again = chat(save: save);
+      expect(again.mode, ClaudeMode.plan);
+      await again.send('hello');
+      expect(args(), containsAllInOrder(['--permission-mode', 'plan']));
+      expect(args(), containsAllInOrder(['--resume', 's1']));
+      expect(again.mode, ClaudeMode.plan);
+      expect(chat().mode, ClaudeMode.ask);
+      for (final l in log().where((l) => l['args'] != null)) {
+        expect('${l['args']}', isNot(contains('ypass')));
+        expect('${l['args']}', isNot(contains('dangerously')));
+      }
+    });
+
+    test('says so when a mode is not offered', () async {
+      config({'modes': 'no'});
+      final c = chat();
+      await c.send('hello');
+      await c.setMode(ClaudeMode.auto);
+      expect(c.mode, ClaudeMode.ask);
+      expect(notice(c).text, contains('stays in "Ask first"'));
+      expect(notice(c).text, contains('not available for your plan'));
+      // Chosen before it runs, it is found out at the start.
+      final d = chat();
+      await d.setMode(ClaudeMode.auto);
+      await d.send('hello');
+      expect(d.mode, ClaudeMode.ask);
+      expect(notice(d).text, contains('did not go into "Automatic"'));
+    });
+
+    test('our own rules hold in Automatic', () async {
+      final memory = Memory(File(p.join(tmp.path, 'data', 'memory.md')));
+      final c = chat(memory: memory);
+      await c.setMode(ClaudeMode.auto);
+      final inside = file('a.txt').path;
+      await c.send('write ${jsonEncode({'file_path': inside, 'content': 'x'})}');
+      expect(file('a.txt').readAsStringSync(), 'x');
+      memory.file.parent.createSync();
+      // The message names the memory, so our rule lets this one go ahead.
+      await c.send('write ${jsonEncode({
+            'file_path': memory.file.path, 'content': '# Memory\n- a\n', //
+          })}');
+      expect(c.items.whereType<ToolItem>().last.memory, isTrue);
+      expect(memory.text, contains('- a'));
+      for (final path in [
+        p.join(tmp.path, 'data', 'databases.json'),
+        file('.mcp.json').path,
+        file(r'.claude\settings.json').path,
+      ]) {
+        final i = await answer(c, 'write', {'file_path': path, 'content': 'x'},
+            Approval.declined);
+        expect(i.status, ToolStatus.declined, reason: path);
+        expect(File(path).existsSync(), isFalse, reason: path);
+      }
+      await answer(c, 'run', {'command': 'del "${tmp.path}/data/databases.json"'},
+          Approval.declined);
+    });
+
+    test('a plan is shown, kept or accepted, and work begins with questions',
+        () async {
+      settings.set('autoBuilds', true);
+      settings.set('autoEdits', true);
+      final c = chat();
+      await c.setMode(ClaudeMode.plan);
+      final no = await answer(c, 'use ExitPlanMode', {'plan': '# Do it'},
+          Approval.declined, before: (i) {
+        expect(i.kind, ToolKind.plan);
+        expect(i.canAlways, isFalse);
+      });
+      expect(no.status, ToolStatus.declined);
+      expect(c.mode, ClaudeMode.plan);
+      await answer(
+          c, 'use ExitPlanMode', {'plan': '# Do it'}, Approval.once);
+      expect(c.mode, ClaudeMode.ask);
+      await answer(c, 'run', {'command': 'del x'}, Approval.declined);
+    });
+  });
+
+  group('allowed for this chat', () {
+    test('searches, pages of a site, and reading in a folder', () async {
+      // Not in the user's temporary folder, which is never offered.
+      final out = Directory(p.join('build', 'read_test')).absolute;
+      Directory(p.join(out.path, 'in', 'deep')).createSync(recursive: true);
+      Directory(p.join(out.path, '.keys')).createSync();
+      for (final n in ['in/a.txt', 'in/deep/b.txt', 'c.txt', '.keys/k.txt']) {
+        File(p.join(out.path, n)).writeAsStringSync('x');
+      }
+      addTearDown(() => out.deleteSync(recursive: true));
+      String at(String n) => p.normalize(p.join(out.path, n));
+      final c = chat();
+      Future<void> asks(String tool, Map input, Approval a, String? label) =>
+          answer(c, 'use $tool', input, a,
+              before: (i) => expect((i.alwaysLabel, i.canAlways),
+                  (label, label != null), reason: '$tool $input'));
+      Future<void> goes(String tool, Map input) async => expect(
+          (await use(c, tool, input)).approval, isNull,
+          reason: '$tool $input');
+
+      await asks('WebSearch', {'query': 'a'}, Approval.always,
+          'Allow web searches in this chat');
+      await goes('WebSearch', {'query': 'b'});
+      await asks('WebFetch', {'url': 'https://a.test/1'}, Approval.always,
+          'Allow pages of a.test in this chat');
+      await goes('WebFetch', {'url': 'https://A.test/2'});
+      await asks('WebFetch', {'url': 'https://b.a.test/'}, Approval.once,
+          'Allow pages of b.a.test in this chat');
+      await asks('WebFetch', {'url': 'https://a.test@b.test/'},
+          Approval.declined, null);
+
+      final label = 'Allow reading ${at('in')} in this chat';
+      await asks('Read', {'file_path': at('in/a.txt')}, Approval.always, label);
+      await goes('Read', {'file_path': at('in/deep/b.txt')});
+      await goes('Grep', {'path': at('in'), 'pattern': 'x'});
+      await goes('Glob', {'path': at('in'), 'pattern': '**/*.txt'});
+      await asks('Read', {'file_path': at('c.txt')}, Approval.once,
+          'Allow reading ${at('.')} in this chat');
+      for (final (tool, input) in [
+        ('Read', {'file_path': '${at('in')}/../.keys/k.txt'}),
+        ('Read', {'file_path': at('.keys/k.txt')}),
+        ('Glob', {'path': at('in'), 'pattern': '../**'}),
+        ('Glob', {'path': at('in'), 'pattern': 'C:/Users/**'}),
+        ('Read', {'file_path': file('../secret').path}),
+        ('Read', {'file_path': r'C:\pagefile.sys'}),
+        ('Task', {'description': 'x'}),
+      ]) {
+        await asks(tool, input, Approval.declined, null);
+      }
+      // Never for changes, and not in another chat.
+      final edit = await answer(c, 'write',
+          {'file_path': at('in/a.txt'), 'content': 'y'}, Approval.declined);
+      expect(edit.canAlways, isFalse);
+      await answer(chat(), 'use WebSearch', {'query': 'a'}, Approval.declined);
+    });
+  });
+
+  test('a second folder is given, also when it is added later', () async {
+    final api = Directory(p.join(tmp.path, 'api'))..createSync();
+    final c = chat();
+    await c.send('one');
+    ws.add(api.path, home: p.join(tmp.path, 'home'));
+    await c.send('two');
+    final starts = [
+      for (final l in log())
+        if (l['args'] != null) l['args'] as List,
+    ];
+    expect(starts, hasLength(2));
+    expect(starts.first, isNot(contains('--add-dir')));
+    expect(starts.last, containsAllInOrder(['--add-dir', ws.roots.last]));
+    expect(starts.last, containsAllInOrder(['--resume', 's1']));
+    final i = await answer(
+        c,
+        'write',
+        {'file_path': p.join(ws.roots.last, 'x.cs'), 'content': 'x'},
+        Approval.once,
+        before: (i) => expect(i.title, 'Write api:/x.cs'));
+    expect(i.canAlways, isTrue);
+    expect(File(p.join(api.path, 'x.cs')).readAsStringSync(), 'x');
+  });
+
+  test('images go with a message and are kept with the chat', () async {
+    final save = file('../chat.json');
+    final png = Uint8List.fromList([0x89, 0x50, 0x4e, 0x47, 1, 2, 3]);
+    final c = chat(save: save);
+    await c.send('look', images: [ChatImage(png, 'png', '12-3.png')]);
+    await c.send('', images: [ChatImage(png, 'png', '12-4.png')]);
+    final [first, second] = prompts();
+    expect(first, [
+      {
+        'type': 'image',
+        'source': {
+          'type': 'base64',
+          'media_type': 'image/png',
+          'data': base64Encode(png),
+        },
+      },
+      {'type': 'text', 'text': 'look'},
+    ]);
+    expect(second, hasLength(1));
+    c.close();
+    final again = chat(save: save);
+    final users = again.items.whereType<UserItem>().toList();
+    expect(users.first.images.single.bytes, png);
+    expect(users.last.images.single.name, '12-4.png');
+    // One that is gone is left out, and nothing else is read.
+    File(p.join(imagesOf(save).path, '12-3.png')).deleteSync();
+    expect(loadImages(save, ['12-3.png', '12-4.png', '../chat.json', 7]),
+        hasLength(1));
+  });
 
   group('conversation', () {
     test('streams, keeps one process, and starts it safely', () async {

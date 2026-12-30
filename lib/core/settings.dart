@@ -25,13 +25,29 @@ class Settings extends ChangeNotifier {
 
   /// Whether the commands in [buildCommands] run without asking.
   bool get autoRunBuilds => _prefs.getBool('autoBuilds') ?? false;
-  List<String> get buildCommands =>
-      _prefs.getStringList('buildCommands') ?? defaultBuildCommands;
+  List<String> get buildCommands {
+    final own = _prefs.getStringList('buildCommands');
+    if (own == null) return defaultBuildCommands;
+    // A list from before the later defaults gets them once. From then on it is
+    // the user's own, and what they take out stays out.
+    return (_prefs.getInt('buildCommandsVersion') ?? 1) >= 2
+        ? own
+        : {...own, ...buildCommandsSince2}.toList();
+  }
+
+  /// Null goes back to following the defaults.
+  Future<void> setBuildCommands(List<String>? lines) async {
+    await set('buildCommandsVersion', lines == null ? null : 2);
+    await set('buildCommands', lines);
+  }
+
+  /// How many minutes a build or test may take. Other commands get 5.
+  int get buildMinutes => _prefs.getInt('buildMinutes') ?? 30;
 
   /// Adds a line to the list, unless it is there. Returns what to tell the user.
   Future<String> addBuildCommand(String line) async {
     if (!buildCommands.contains(line)) {
-      await set('buildCommands', [...buildCommands, line]);
+      await setBuildCommands([...buildCommands, line]);
     }
     return 'Added to the command list.'
         '${autoRunBuilds ? '' : ' Turn on "Run build commands without asking" '

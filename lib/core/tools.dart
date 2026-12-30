@@ -47,11 +47,37 @@ final List<Map<String, dynamic>> toolSpecs = [
     'path': toolField('string', 'File, relative to the project.'),
     'content': toolField('string', 'The complete file content.'),
   }, ['path', 'content']),
-  toolSpec('run_command',
-      'Run a shell command in the project folder and return its output. Do not start programs that never exit.', {
-    'command': toolField('string', 'The command.'),
-  }, ['command']),
 ];
+
+/// [folders] is whether the project has more than one.
+List<Map<String, dynamic>> commandSpecs({required bool folders}) {
+  final command = {
+    'command': toolField('string', 'The command.'),
+    if (folders)
+      'folder': toolField('string',
+          'Folder to run it in, such as "api:/". Default: the main folder.'),
+  };
+  final id = {'id': toolField('integer', 'Number of the command.')};
+  return [
+    toolSpec('run_command',
+        'Run a shell command in the project folder, wait until it ends, and return its output. For programs that keep running, use start_command.',
+        command, ['command']),
+    toolSpec('start_command',
+        'Start a command that keeps running, such as a server, "flutter run", or "adb logcat". Returns its number and first output. It ends with the chat.',
+        command, ['command']),
+    toolSpec('read_output',
+        'Get the new output of a command from start_command, and whether it still runs.', {
+      ...id,
+      'wait_seconds': toolField('integer', 'Wait up to this long for new output, 0 to 60. Default 5.'),
+    }, ['id']),
+    toolSpec('send_input',
+        'Send text to a command from start_command. For "flutter run", send only the key: r reloads, R restarts, q quits. For others, a line end is added.', {
+      ...id,
+      'text': toolField('string', 'The text or key.'),
+    }, ['id', 'text']),
+    toolSpec('stop_command', 'Stop a command from start_command.', id, ['id']),
+  ];
+}
 
 /// Offered only when there is a memory file.
 final List<Map<String, dynamic>> memorySpecs = [

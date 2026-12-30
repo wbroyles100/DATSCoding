@@ -63,6 +63,12 @@ void main() {
     expect(find.text('Credits'), findsOne);
   });
 
+  test('the newest entry in the changelog is this version', () {
+    final entry = RegExp(r'^## \[([\d.]+)\] - \d{4}-\d\d-\d\d$', multiLine: true)
+        .firstMatch(File('CHANGELOG.md').readAsStringSync().replaceAll('\r', ''));
+    expect(entry?.group(1), version);
+  });
+
   testWidgets('Settings opens it', (t) async {
     SharedPreferences.setMockInitialValues({});
     final state = AppState(Settings(await SharedPreferences.getInstance()));

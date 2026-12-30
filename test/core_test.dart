@@ -177,7 +177,7 @@ void main() {
     final t = await runCommand(
         Platform.isWindows ? 'Start-Sleep 60' : 'sleep 60', ws.root,
         cancel: never, timeout: const Duration(seconds: 1));
-    expect(t, startsWith('Stopped: it ran longer'));
+    expect(t, contains('ran longer than the time limit'));
   });
 
   group('Windows commands', () {

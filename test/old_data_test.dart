@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dats_coding/app_state.dart';
+import 'package:dats_coding/core/build_commands.dart';
 import 'package:dats_coding/core/agent.dart';
 import 'package:dats_coding/core/claude_chat.dart';
 import 'package:dats_coding/core/claude_program.dart';
@@ -129,7 +130,8 @@ void main() {
     expect(s.settings.recent, [project, r'C:\other']);
     expect((s.settings.dark, s.settings.autoApproveEdits, s.settings.autoRunBuilds),
         (false, true, true));
-    expect(s.settings.buildCommands, ['flutter test', 'my build']);
+    expect(s.settings.buildCommands,
+        ['flutter test', 'my build', ...buildCommandsSince2]);
     expect((s.settings.editorShare, s.settings.treeWidth, s.settings.contextLength),
         (0.55, 300.0, 8192));
     expect(s.settings.claudeFolders, [project]);

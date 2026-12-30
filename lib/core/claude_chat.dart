@@ -10,6 +10,7 @@ import 'chat.dart';
 import 'claude_program.dart';
 import 'db/database.dart';
 import 'db/db_tools.dart';
+import 'images.dart';
 import 'memory.dart';
 import 'settings.dart';
 import 'tools.dart';
@@ -19,6 +20,20 @@ import 'workspace.dart';
 class _ClaudeError implements Exception {
   _ClaudeError(this.message);
   final String message;
+}
+
+/// How much Claude may do without a question.
+enum ClaudeMode {
+  ask('default', 'Ask first', 'Asks before changes and commands'),
+  auto('auto', 'Automatic', 'Claude Code decides what is safe'),
+  plan('plan', 'Plan', 'Only looks, then shows a plan');
+
+  const ClaudeMode(this.id, this.label, this.about);
+
+  /// Claude Code's own name for it.
+  final String id;
+  final String label;
+  final String about;
 }
 
 /// A chat with Claude, through the user's own installed and signed-in Claude
@@ -51,6 +66,48 @@ class ClaudeChat extends ChatSession {
   bool _databasesGiven = false;
   bool get _hasDatabases =>
       databases?.anyFor(claude: true) ?? false;
+
+  ClaudeMode _mode = ClaudeMode.ask;
+  ClaudeMode get mode => _mode;
+
+  /// Changes how much is asked, also while Claude works.
+  Future<void> setMode(ClaudeMode mode) async {
+    if (mode == _mode) return;
+    if (_proc != null) {
+      try {
+        await _control({'subtype': 'set_permission_mode', 'mode': mode.id})
+            .timeout(const Duration(seconds: 10));
+      } on _ClaudeError catch (e) {
+        _notice('This chat stays in "${_mode.label}". ${e.message}',
+            error: true);
+        return notifyListeners();
+      } on TimeoutException {
+        _notice('This chat stays in "${_mode.label}". Claude Code did not '
+            'answer.', error: true);
+        return notifyListeners();
+      }
+    }
+    _mode = mode;
+    _save();
+    notifyListeners();
+  }
+
+  /// Claude Code says which mode it is in, for example after a plan.
+  void _modeIs(Object? id) {
+    if (id == null) return;
+    final now = ClaudeMode.values.where((m) => m.id == id).firstOrNull ??
+        ClaudeMode.ask;
+    if (now == _mode) return;
+    _mode = now;
+    notifyListeners();
+  }
+
+  /// The added folders that the running process knows.
+  List<String> _foldersGiven = const [];
+
+  /// What the user allowed for the rest of this chat, apart from commands:
+  /// web searches, the pages of a site, and reading in a folder.
+  final Set<String> _rules = {};
 
   /// What Claude was last told about the chosen database. The tools stay the
   /// same when the choice changes, so the process can go on.
@@ -86,6 +143,7 @@ class ClaudeChat extends ChatSession {
 
   /// A message that Claude Code has not been given yet.
   String? _undelivered;
+  List<ChatImage> _undeliveredImages = const [];
   Completer<void>? _turn;
   int _nextId = 0;
   final Map<String, Completer<Map<String, dynamic>>> _replies = {};
@@ -148,7 +206,11 @@ class ClaudeChat extends ChatSession {
           copy: 'https://code.claude.com/docs/en/setup');
     }
     // Asked before Claude Code runs in the folder at all.
-    final files = claudeProjectFiles(workspace.root);
+    final files = {
+      for (final r in workspace.roots)
+        for (final f in claudeProjectFiles(r))
+          r == workspace.root ? f : p.join(r, f),
+    };
     final trust = '${workspace.root}|${files.join('|')}';
     if (files.isNotEmpty && !settings.claudeFolders.contains(trust)) {
       return ChatBlock(
@@ -205,21 +267,28 @@ class ClaudeChat extends ChatSession {
   // ---- The conversation ----
 
   @override
-  Future<void> send(String text) async {
+  bool get takesImages => true;
+
+  @override
+  Future<void> send(String text, {List<ChatImage> images = const []}) async {
     text = text.trim();
-    if (busy || text.isEmpty || _block != null) return;
-    items.add(UserItem(text));
-    await _deliver(text);
+    if (busy || (text.isEmpty && images.isEmpty) || _block != null) return;
+    saveImages(saveFile, images);
+    items.add(UserItem(text, images));
+    await _deliver(text, images);
   }
 
   @override
   Future<void> resume() async {
     if (busy || _block != null) return;
-    await _deliver(_undelivered ?? 'Continue.');
+    final text = _undelivered;
+    await _deliver(
+        text ?? 'Continue.', text == null ? const [] : _undeliveredImages);
   }
 
-  Future<void> _deliver(String text) async {
+  Future<void> _deliver(String text, List<ChatImage> images) async {
     _undelivered = text;
+    _undeliveredImages = images;
     _stopping = false;
     busy = true;
     notifyListeners();
@@ -227,7 +296,8 @@ class ClaudeChat extends ChatSession {
     try {
       if (_proc != null &&
           ((memory?.text ?? '') != _memorySeen ||
-              _hasDatabases != _databasesGiven)) {
+              _hasDatabases != _databasesGiven ||
+              !listEquals(_foldersGiven, _folders))) {
         await _retire();
       }
       if (_proc == null) {
@@ -247,16 +317,25 @@ class ClaudeChat extends ChatSession {
         'type': 'user',
         'message': {
           'role': 'user',
-          'content': choice == _choiceTold
+          'content': choice == _choiceTold && images.isEmpty
               ? text
               : [
-                  {
+                  if (choice != _choiceTold) {
                     'type': 'text',
                     'text': '[Note from the app DATS Coding, not from the '
                         'user: ${choice.isEmpty ? 'There are no databases any '
                             'more.' : choice}]',
                   },
-                  {'type': 'text', 'text': text},
+                  for (final i in images)
+                    {
+                      'type': 'image',
+                      'source': {
+                        'type': 'base64',
+                        'media_type': i.mime,
+                        'data': base64Encode(i.bytes),
+                      },
+                    },
+                  if (text.isNotEmpty) {'type': 'text', 'text': text},
                 ],
         },
         'parent_tool_use_id': null,
@@ -330,10 +409,13 @@ class ClaudeChat extends ChatSession {
 
   // ---- The process ----
 
+  List<String> get _folders => workspace.roots.skip(1).toList();
+
   Future<void> _start() async {
     final program = _program!;
     _memorySeen = memory?.text ?? '';
     _databasesGiven = _hasDatabases;
+    _foldersGiven = _folders;
     final Process proc;
     try {
       proc = await Process.start(
@@ -346,7 +428,9 @@ class ClaudeChat extends ChatSession {
             '--verbose',
             '--include-partial-messages',
             '--permission-prompt-tool', 'stdio',
-            '--permission-mode', _permissionMode,
+            '--permission-mode',
+            _mode == ClaudeMode.ask ? _permissionMode : _mode.id,
+            if (_foldersGiven.isNotEmpty) ...['--add-dir', ..._foldersGiven],
             if (memory != null) ...[
               '--append-system-prompt', _memoryPrompt(memory!),
               // Otherwise a chat that goes on keeps the text it began with.
@@ -392,8 +476,19 @@ class ClaudeChat extends ChatSession {
       await reading.timeout(const Duration(seconds: 2), onTimeout: () => []);
       _ended(proc, code, errors.trim());
     }));
-    final hello = await _control({'subtype': 'initialize', 'hooks': null})
-        .timeout(const Duration(seconds: 60), onTimeout: () {
+    final hello = await _control({
+      'subtype': 'initialize',
+      // Asked by Claude Code before each of these, in every mode.
+      'hooks': {
+        'PreToolUse': [
+          {
+            'matcher': 'Edit|Write|NotebookEdit|Bash|PowerShell',
+            'hookCallbackIds': [_hook],
+            'timeout': 60,
+          },
+        ],
+      },
+    }).timeout(const Duration(seconds: 60), onTimeout: () {
       _kill();
       throw _ClaudeError('Claude Code did not answer.');
     });
@@ -405,6 +500,32 @@ class ClaudeChat extends ChatSession {
       throw _ClaudeError('Your message was not sent.');
     }
   }
+
+  static const _hook = 'dats_coding_own';
+
+  /// Whether the app must be asked, also when Claude Code would go ahead: for
+  /// the app's own data, such as the memory, and for what decides which
+  /// programs Claude Code may start.
+  bool _mustAsk(Map<String, dynamic> input) {
+    final path = (input['file_path'] ?? input['notebook_path'])?.toString();
+    if (path != null) {
+      final parts = p.split(p.normalize(path).toLowerCase());
+      return (memory?.isAt(path) ?? false) ||
+          // Claude Code also keeps notes and plans in the user's .claude folder.
+          parts.contains('.claude') &&
+              (workspace.rootOf(path) != null ||
+                  parts.last.startsWith('settings')) ||
+          parts.last == '.mcp.json' ||
+          _ownData.any((d) => p.isWithin(d, path));
+    }
+    final command = '${input['command']}'.toLowerCase().replaceAll('/', r'\');
+    return command.contains('dats coding') ||
+        _ownData.any((d) => command.contains(d.toLowerCase()));
+  }
+
+  List<String> get _ownData => [
+        if (memory != null) memory!.file.parent.path,
+      ];
 
   String _memoryPrompt(Memory m) =>
       'You are running inside the app DATS Coding. The user keeps a memory '
@@ -539,6 +660,16 @@ class ClaudeChat extends ChatSession {
         if (r['subtype'] == 'can_use_tool') {
           _begin();
           unawaited(_ask(id, r));
+        } else if (r['subtype'] == 'hook_callback') {
+          final ask = _mustAsk(_map(_map(r['input'])['tool_input']));
+          _respond(id, {
+            if (ask)
+              'hookSpecificOutput': {
+                'hookEventName': 'PreToolUse',
+                'permissionDecision': 'ask',
+                'permissionDecisionReason': 'DATS Coding always asks about this',
+              },
+          });
         } else if (r['subtype'] == 'mcp_message') {
           unawaited(_serve(id, r['server_name'], _map(r['message'])));
         } else {
@@ -593,6 +724,16 @@ class ClaudeChat extends ChatSession {
         if (!_isPlan(j['apiKeySource'])) return _refuse();
         sessionId = j['session_id']?.toString() ?? sessionId;
         _model = j['model']?.toString() ?? _model;
+        if (_mode != ClaudeMode.ask &&
+            j['permissionMode'] != null &&
+            j['permissionMode'] != _mode.id) {
+          _notice('Claude Code did not go into "${_mode.label}". Your plan or '
+              'its version may not have that.');
+        }
+        _modeIs(j['permissionMode']);
+        _save();
+      case 'status' when j['permissionMode'] != null:
+        _modeIs(j['permissionMode']);
         _save();
       case 'api_retry':
         _note = 'Claude is not answering. Trying again…';
@@ -745,7 +886,9 @@ class ClaudeChat extends ChatSession {
         RegExp(pattern, caseSensitive: false).hasMatch(text);
     if (has('No conversation found')) {
       sessionId = null;
-      _undelivered = items.whereType<UserItem>().lastOrNull?.text;
+      final last = items.whereType<UserItem>().lastOrNull;
+      _undelivered = last?.text;
+      _undeliveredImages = last?.images ?? const [];
       return 'Claude Code no longer has this conversation, so it cannot be '
           'continued. Your next message starts a new one in this tab, without '
           'the messages above.';
@@ -777,6 +920,7 @@ class ClaudeChat extends ChatSession {
               'Edit' || 'Write' => ToolKind.edit,
               'Bash' || 'PowerShell' => ToolKind.command,
               'AskUserQuestion' => ToolKind.question,
+              'ExitPlanMode' => ToolKind.plan,
               _ when name.startsWith('mcp__${_server}__') => ToolKind.database,
               _ => ToolKind.other,
             });
@@ -786,7 +930,7 @@ class ClaudeChat extends ChatSession {
 
   String _path(Object? path) {
     final s = path?.toString() ?? '';
-    return p.isWithin(workspace.root, s) ? workspace.relative(s) : s;
+    return workspace.rootOf(s) != null ? workspace.relative(s) : s;
   }
 
   String _title(String name, Map<String, dynamic> a) => switch (name) {
@@ -800,6 +944,8 @@ class ClaudeChat extends ChatSession {
         'WebSearch' => 'Search the web for "${a['query']}"',
         'Task' || 'Agent' => 'Helper: ${a['description']}',
         'AskUserQuestion' => 'Question',
+        'EnterPlanMode' => 'Make a plan first',
+        'ExitPlanMode' => 'Plan',
         'mcp__${_server}__query_database' =>
           queryTitle(a['connection'], '${a['sql']}'),
         'mcp__${_server}__describe_database' =>
@@ -844,11 +990,11 @@ class ClaudeChat extends ChatSession {
         return false; // [_ask] decides.
       }
       // These decide what Claude Code itself may do, so they always ask.
-      final parts = p.split(p.normalize(relative).toLowerCase());
+      final parts = relative.toLowerCase().split('/');
       if (parts.contains('.claude') || parts.last == '.mcp.json') return false;
       return item.canAlways = true;
     } on ToolError {
-      if (!item.memory && !p.isWithin(workspace.root, path)) {
+      if (!item.memory && workspace.rootOf(path) == null) {
         item.title = '${item.title} (outside this folder)';
       }
       return false;
@@ -914,7 +1060,10 @@ class ClaudeChat extends ChatSession {
     var allowed = false;
     switch (item.kind) {
       case ToolKind.edit:
-        allowed = _plan(item, input) && settings.autoApproveEdits;
+        // Planning is for looking only, so a change is a surprise there.
+        allowed = _plan(item, input) &&
+            settings.autoApproveEdits &&
+            _mode != ClaudeMode.plan;
         if (item.memory) {
           allowed = item.change?.path == 'memory' && memoryAskedFor;
         }
@@ -925,6 +1074,7 @@ class ClaudeChat extends ChatSession {
           final bash = item.name != 'PowerShell';
           final list = settings.buildCommands;
           if (settings.autoRunBuilds &&
+              _mode != ClaudeMode.plan &&
               isBuildCommand(text, list, workspace, bash: bash)) {
             allowed = item.unasked = true;
           } else {
@@ -937,11 +1087,22 @@ class ClaudeChat extends ChatSession {
         // Asked about when it is carried out, by [_database].
         allowed = databaseTools
             .contains(item.name.substring('mcp__${_server}__'.length));
-      case ToolKind.other:
+      case ToolKind.plan:
         item.canAlways = false;
+      case ToolKind.other:
+        final rule = _ruleFor(item.name, input);
+        item
+          ..canAlways = rule != null
+          ..alwaysLabel = rule?.label;
         // Claude has its text already, and must read it before an edit.
         allowed = item.name == 'Read' &&
-            (memory?.isAt(input['file_path']?.toString() ?? '') ?? false);
+                (memory?.isAt(input['file_path']?.toString() ?? '') ?? false) ||
+            rule != null &&
+                _rules.any((r) =>
+                    r == rule.key ||
+                    r.startsWith('in ') &&
+                        rule.key.startsWith('in ') &&
+                        p.isWithin(r.substring(3), rule.key.substring(3)));
     }
     if (_stopping) {
       return _respond(id, {'behavior': 'deny', 'message': 'The user stopped.'});
@@ -959,6 +1120,9 @@ class ClaudeChat extends ChatSession {
           'behavior': 'deny',
           'message': _stopping
               ? 'The user stopped the work.'
+              : item.kind == ToolKind.plan
+              ? 'The user wants to go on planning. Ask what should be '
+                  'different.'
               : 'The user declined this. Do not try it again; ask what they '
                   'want instead.',
         });
@@ -983,6 +1147,9 @@ class ClaudeChat extends ChatSession {
       if (choice == Approval.always && item.canAlways) {
         if (item.kind == ToolKind.command) _allowed.add(command);
         if (item.kind == ToolKind.edit) await settings.set('autoEdits', true);
+        if (item.kind == ToolKind.other) {
+          _rules.add(_ruleFor(item.name, input)!.key);
+        }
       }
     }
     if (item.memory) {
@@ -998,8 +1165,70 @@ class ClaudeChat extends ChatSession {
       'updatedInput': item.kind == ToolKind.question
           ? {...input, 'answers': item.answers}
           : input,
+      // The work after a plan begins with questions, whatever came before.
+      if (item.kind == ToolKind.plan)
+        'updatedPermissions': [
+          {
+            'type': 'setMode',
+            'mode': ClaudeMode.ask.id,
+            'destination': 'session',
+          },
+        ],
     });
+    if (item.kind == ToolKind.plan) _modeIs(ClaudeMode.ask.id);
     notifyListeners();
+  }
+
+  /// What could be allowed for the rest of the chat, along with this request.
+  ({String key, String label})? _ruleFor(
+      String tool, Map<String, dynamic> input) {
+    switch (tool) {
+      case 'WebSearch':
+        return (key: 'search', label: 'Allow web searches in this chat');
+      case 'WebFetch':
+        final url = Uri.tryParse('${input['url']}');
+        if (url == null || url.host.isEmpty || url.userInfo.isNotEmpty) {
+          return null;
+        }
+        return (
+          key: 'site ${url.host.toLowerCase()}',
+          label: 'Allow pages of ${url.host} in this chat'
+        );
+      case 'Read' || 'Grep' || 'Glob':
+        final path = (input['file_path'] ?? input['path'])?.toString() ?? '';
+        if (!p.isAbsolute(path)) return null;
+        // A pattern can name another place than the folder.
+        final pattern = tool == 'Glob' ? '${input['pattern']}' : '';
+        if (pattern.contains('..') ||
+            pattern.contains(':') ||
+            pattern.startsWith(RegExp(r'[\\/~]'))) {
+          return null;
+        }
+        final String folder;
+        try {
+          final isFolder = Directory(path).existsSync();
+          final real = p.normalize((isFolder ? Directory(path) : File(path))
+              .resolveSymbolicLinksSync());
+          folder = isFolder ? real : p.dirname(real);
+          // Such files are where passwords and keys are kept.
+          if (p.split(real).any(
+              (s) => s.startsWith('.') || s.toLowerCase() == 'appdata')) {
+            return null;
+          }
+        } on FileSystemException {
+          return null;
+        }
+        final home = Platform
+            .environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+        if (p.equals(folder, p.dirname(folder)) ||
+            home != null &&
+                (p.equals(folder, home) || p.isWithin(folder, home))) {
+          return null; // That would be nearly everything.
+        }
+        return (key: 'in $folder', label: 'Allow reading $folder in this chat');
+      default:
+        return null;
+    }
   }
 
   // ---- The databases, as a tool server inside the app ----
@@ -1144,11 +1373,17 @@ class ClaudeChat extends ChatSession {
               'kind': kind,
               'folder': workspace.root,
               'session': sessionId,
+              'mode': _mode.name,
               'items': [
                 for (final i in items)
                   if (i is! AssistantItem || '${i.text}${i.reasoning}'.isNotEmpty)
                   switch (i) {
-                    UserItem() => {'type': 'user', 'text': i.text},
+                    UserItem() => {
+                        'type': 'user',
+                        'text': i.text,
+                        if (i.images.isNotEmpty)
+                          'images': [for (final x in i.images) x.name],
+                      },
                     AssistantItem() => {
                         'type': 'claude',
                         'text': i.text,
@@ -1185,11 +1420,15 @@ class ClaudeChat extends ChatSession {
     try {
       final j = jsonDecode(f.readAsStringSync()) as Map;
       sessionId = j['session'] as String?;
+      _mode = ClaudeMode.values
+              .where((m) => m.name == j['mode'])
+              .firstOrNull ??
+          ClaudeMode.ask;
       for (final i in j['items'] as List) {
         final text = i['text']?.toString() ?? '';
         switch (i['type']) {
           case 'user':
-            items.add(UserItem(text));
+            items.add(UserItem(text, loadImages(f, i['images'])));
           case 'claude':
             items.add(AssistantItem()
               ..text = text

@@ -8,6 +8,7 @@ import 'common.dart';
 /// The name in the credits here. LICENSE, README.md, Runner.rc, and launcher.rc
 /// have it too.
 const authorName = 'Wade Broyles, Digital Asset Tracking Systems Inc.';
+const motto = 'Avoid clutter, keep it simple!';
 const authorSite = 'https://www.datsgps.com';
 
 /// README.md has it too.
@@ -114,6 +115,8 @@ class _AboutAppDialogState extends State<AboutAppDialog> {
                         children: [
                           Text('DATS Coding', style: theme.headlineSmall),
                           Text('Version $_version'),
+                          const Text(motto,
+                              style: TextStyle(fontStyle: FontStyle.italic)),
                         ]),
                   ),
                 ]),

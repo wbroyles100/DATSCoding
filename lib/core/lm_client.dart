@@ -14,6 +14,7 @@ class LmModel {
     this.contextLength,
     this.maxContextLength,
     this.reasoningOptions = const [],
+    this.vision = false,
   }) : name = name ?? id;
 
   /// The id to send in chat requests.
@@ -26,6 +27,9 @@ class LmModel {
   final int? maxContextLength;
 
   final List<String> reasoningOptions;
+
+  /// Whether it can look at pictures, as far as the server says.
+  final bool vision;
 }
 
 class LmException implements Exception {
@@ -162,6 +166,7 @@ class LmClient {
             loaded: loaded,
             contextLength: context,
             maxContextLength: (m['max_context_length'] as num?)?.toInt(),
+            vision: caps is Map && caps['vision'] == true,
             reasoningOptions: [
               if (options is List)
                 for (final o in options) o.toString(),

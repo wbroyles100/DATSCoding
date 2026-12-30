@@ -4,8 +4,58 @@ import 'dart:io';
 
 import 'windows_job.dart';
 
+/// Starts one shell command in [folder]. Uses Windows PowerShell on Windows and
+/// sh elsewhere. [input] says that text may be sent to it later.
+Future<Process> startShell(String command, String folder,
+    {bool input = false}) async {
+  if (!Platform.isWindows) {
+    // setsid gives the command its own group, so Stop ends its children too.
+    return Process.start('setsid', ['sh', '-c', command],
+        workingDirectory: folder);
+  }
+  final script = "\$ProgressPreference='SilentlyContinue'\n"
+      '[Console]::OutputEncoding=[Text.Encoding]::UTF8\n'
+      '$command\n'
+      '\$ok = \$?\n'
+      'if (\$null -ne \$LASTEXITCODE) { exit \$LASTEXITCODE }\n'
+      'if (-not \$ok) { exit 1 }';
+  // Plain text, not -EncodedCommand: that turns error messages into XML.
+  // Process.start escapes the quotes in it.
+  return Process.start(
+    'powershell.exe',
+    [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      // Otherwise PowerShell takes the input before the program gets it.
+      if (input) ...['-InputFormat', 'None'],
+      '-OutputFormat', 'Text', '-Command', script,
+    ],
+    workingDirectory: folder,
+  );
+}
+
+/// Ends a command and everything it started.
+Future<void> endShell(Process proc, WindowsJob? job) async {
+  if (!Platform.isWindows) {
+    await Process.run('kill', ['-KILL', '--', '-${proc.pid}']);
+  } else if (job == null || !job.terminate()) {
+    await Process.run('taskkill', ['/PID', '${proc.pid}', '/T', '/F']);
+  }
+}
+
+/// Builds, tests, and downloads may take long; for anything else that is a sign
+/// that it hangs.
+final _build = RegExp(
+    r'\b(flutter(\.bat)?\s+(build|test|pub|create|precache)|'
+    r'dart(\.bat)?\s+(test|pub|run|compile)|'
+    r'dotnet(\.exe)?\s+(build|test|publish|restore|pack|ef|tool|workload)|'
+    r'gradlew?(\.bat)?|msbuild|cmake|ninja|cargo|mvn|docker\s+build|'
+    r'(npm|pnpm|yarn)\s+(i|install|ci|run\s+build|build|test))\b',
+    caseSensitive: false);
+
+Duration timeLimit(String command, int buildMinutes) => Duration(
+    minutes: _build.hasMatch(command) && buildMinutes > 5 ? buildMinutes : 5);
+
 /// Runs one shell command in [folder] and returns its output for the model.
-/// Uses Windows PowerShell on Windows and sh elsewhere.
 Future<String> runCommand(
   String command,
   String folder, {
@@ -14,28 +64,7 @@ Future<String> runCommand(
 }) async {
   final Process proc;
   try {
-    if (Platform.isWindows) {
-      final script = "\$ProgressPreference='SilentlyContinue'\n"
-          '[Console]::OutputEncoding=[Text.Encoding]::UTF8\n'
-          '$command\n'
-          '\$ok = \$?\n'
-          'if (\$null -ne \$LASTEXITCODE) { exit \$LASTEXITCODE }\n'
-          'if (-not \$ok) { exit 1 }';
-      // Plain text, not -EncodedCommand: that turns error messages into XML.
-      // Process.start escapes the quotes in it.
-      proc = await Process.start(
-        'powershell.exe',
-        [
-          '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-          '-OutputFormat', 'Text', '-Command', script,
-        ],
-        workingDirectory: folder,
-      );
-    } else {
-      // setsid gives the command its own group, so Stop ends its children too.
-      proc = await Process.start('setsid', ['sh', '-c', command],
-          workingDirectory: folder);
-    }
+    proc = await startShell(command, folder);
   } on ProcessException catch (e) {
     return 'The command could not start: ${e.message}';
   }
@@ -53,25 +82,21 @@ Future<String> runCommand(
   Future<void> kill(String why) async {
     if (stopped != null) return;
     stopped = why;
-    if (Platform.isWindows) {
-      if (job == null || !job.terminate()) {
-        await Process.run('taskkill', ['/PID', '${proc.pid}', '/T', '/F']);
-      }
-    } else {
-      await Process.run('kill', ['-KILL', '--', '-${proc.pid}']);
-    }
+    await endShell(proc, job);
   }
 
   var ended = false;
   final timer = Timer(timeout,
-      () => kill('Stopped: it ran longer than ${timeout.inMinutes} minutes.'));
+      () => kill('Stopped by the app: it ran longer than the time limit of '
+          '${timeout.inMinutes} minutes, so it did not finish. For a program '
+          'that keeps running, such as a server, use start_command.'));
   unawaited(cancel.then((_) async {
     if (!ended) await kill('Stopped by the user.');
   }));
   final code = await proc.exitCode;
   ended = true;
   timer.cancel();
-  job?.close();
+  job?.release();
   // A background child can hold the pipes open, so do not wait for ever.
   await reading.timeout(const Duration(seconds: 2), onTimeout: () => []);
   final text = out.text.trim();

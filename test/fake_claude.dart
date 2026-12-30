@@ -41,6 +41,9 @@ Future<void> main(List<String> args) async {
     exit(1);
   }
   final waiting = <String, Completer<Map>>{};
+  var mode = args[args.indexOf('--permission-mode') + 1];
+  if (mode == 'manual' || config['modes'] == 'no') mode = 'default';
+  Map? hook;
   var interrupted = Completer<void>();
   var n = 0;
 
@@ -107,6 +110,28 @@ Future<void> main(List<String> args) async {
     return reply.future;
   }
 
+  /// Asks the hook of the app, and then the app, as far as the mode needs it.
+  Future<Map> may(String id, String name, Map input) async {
+    var must = mode == 'default' || name == 'ExitPlanMode' ||
+        name == 'AskUserQuestion';
+    if (hook != null && RegExp('^(${hook['matcher']})\$').hasMatch(name)) {
+      final reply = waiting['h_$id'] = Completer();
+      _out({
+        'type': 'control_request',
+        'request_id': 'h_$id',
+        'request': {
+          'subtype': 'hook_callback',
+          'callback_id': hook['hookCallbackIds'][0],
+          'input': {'tool_name': name, 'tool_input': input},
+        },
+      });
+      final h = await reply.future;
+      must |= h['hookSpecificOutput']?['permissionDecision'] == 'ask';
+    }
+    if (must) return ask(id, name, input);
+    return {'behavior': 'allow', 'updatedInput': input};
+  }
+
   /// Calls a tool server that is inside the app.
   Future<Map> mcp(String id, String method, [Map params = const {}]) async {
     final reply = waiting['m_$id'] = Completer();
@@ -141,9 +166,31 @@ Future<void> main(List<String> args) async {
       'session_id': 's1',
       'model': 'fake',
       'apiKeySource': config['key'] ?? 'none',
+      'permissionMode': mode,
     });
     final words = prompt.split(' ');
     switch (words.first) {
+      case 'use':
+        final id = 't${n++}';
+        final Map input =
+            jsonDecode(prompt.substring(5 + words[1].length));
+        use(id, words[1], input);
+        final r = await may(id, words[1], input);
+        if (r['behavior'] == 'allow') {
+          for (final u in (r['updatedPermissions'] as List?) ?? const []) {
+            if (u['type'] != 'setMode') continue;
+            mode = u['mode'];
+            _out({
+              'type': 'system', 'subtype': 'status', 'permissionMode': mode, //
+            });
+          }
+          used(id, 'did it');
+          text('Done.');
+        } else {
+          used(id, r['message'], error: true);
+          text('Not done.');
+        }
+        done();
       case 'write' || 'edit' || 'read' || 'run' || 'ask':
         final id = 't${n++}';
         final Map input = jsonDecode(
@@ -156,7 +203,7 @@ Future<void> main(List<String> args) async {
           _ => 'AskUserQuestion',
         };
         use(id, name, input);
-        final r = await ask(id, name, input);
+        final r = await may(id, name, input);
         if (r['behavior'] == 'allow') {
           final i = r['updatedInput'] as Map;
           if (name == 'Write') {
@@ -244,10 +291,29 @@ Future<void> main(List<String> args) async {
     switch (j['type']) {
       case 'user':
         final content = j['message']['content'];
-        unawaited(turn(content is List ? content.last['text'] : content));
+        unawaited(turn(
+            content is List ? content.last['text'] ?? 'an image' : content));
       case 'control_response':
         waiting[j['response']['request_id']]?.complete(j['response']['response'] ?? {});
       case 'control_request':
+        final request = j['request'];
+        if (request['subtype'] == 'initialize') {
+          hook = request['hooks']?['PreToolUse']?[0];
+        }
+        if (request['subtype'] == 'set_permission_mode') {
+          if (config['modes'] == 'no') {
+            _out({
+              'type': 'control_response',
+              'response': {
+                'subtype': 'error',
+                'request_id': j['request_id'],
+                'error': 'auto mode is not available for your plan',
+              },
+            });
+            continue;
+          }
+          mode = request['mode'];
+        }
         if (j['request']['subtype'] == 'interrupt') {
           for (final w in waiting.values) {
             if (!w.isCompleted) w.complete({'behavior': 'deny', 'message': ''});

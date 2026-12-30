@@ -21,14 +21,74 @@ class TextFile {
   final bool bom;
 }
 
-/// The open folder. Every path from the model passes through [resolve], which
-/// refuses anything that ends up outside the folder.
+/// The open folder, and any that were added to it. Every path from the model
+/// passes through [resolve], which refuses anything that ends up outside them.
+///
+/// Paths in an added folder start with its name and a colon, as in
+/// "api:/lib/x.cs". Windows allows no colon in names, so nothing in the open
+/// folder can have such a path.
 class Workspace {
   Workspace(String folder)
       : root = p.normalize(Directory(folder).absolute.resolveSymbolicLinksSync());
 
   final String root;
   String get name => p.basename(root).isEmpty ? root : p.basename(root);
+
+  /// The added folders: where each one is, by name.
+  Map<String, String> get added => Map.unmodifiable(_added);
+  final Map<String, String> _added = {};
+  List<String> get roots => [root, ..._added.values];
+
+  /// Adds a folder to the project and returns its name. [home] is the user's
+  /// own folder.
+  String add(String folder, {String? home}) {
+    final String real;
+    try {
+      real = p.normalize(Directory(folder).absolute.resolveSymbolicLinksSync());
+      Directory(real).listSync();
+    } on FileSystemException {
+      throw ToolError('Cannot open $folder.');
+    }
+    final env = Platform.environment;
+    home ??= env[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+    final windows = env['SystemRoot'];
+    bool within(String outer, String inner) =>
+        p.equals(outer, inner) || p.isWithin(outer, inner);
+    if (p.equals(real, p.dirname(real)) ||
+        (home != null && within(real, home)) ||
+        (windows != null && within(windows, real))) {
+      throw ToolError('$real holds much more than a project. Choose the '
+          'folder of the project itself.');
+    }
+    for (final r in roots) {
+      if (within(r, real)) {
+        throw ToolError('$real is in this project already.');
+      }
+      if (within(real, r)) {
+        throw ToolError('$real contains $r, which is in this project. Open '
+            'the outer folder instead.');
+      }
+    }
+    // At least two letters, because one would look like a drive.
+    var base = p.basename(real).replaceAll(RegExp(r'[\s:"<>|]+'), '-');
+    if (base.length < 2) base = 'folder-$base';
+    var name = base;
+    for (var i = 2;
+        [this.name, ..._added.keys]
+            .any((n) => n.toLowerCase() == name.toLowerCase());
+        i++) {
+      name = '$base-$i';
+    }
+    _added[name] = real;
+    return name;
+  }
+
+  void remove(String name) => _added.remove(name);
+
+  /// Which of the folders [full] is in, or null.
+  String? rootOf(String full) => roots
+      .where((r) => p.equals(r, full) || p.isWithin(r, full))
+      .firstOrNull;
 
   static const maxTextBytes = 2 * 1024 * 1024;
 
@@ -39,11 +99,24 @@ class Workspace {
     'venv', '.mypy_cache', '.pytest_cache', '.next', 'Library', 'Temp',
   };
 
-  String resolve(String path, {bool forWrite = false}) {
+  static final _inAdded = RegExp(r'^([^\\/:]{2,}):[\\/]*(.*)$');
+
+  /// The full path. A relative one starts in [from], which is the open folder
+  /// if it is not given.
+  String resolve(String path, {bool forWrite = false, String? from}) {
     var input = path.trim();
     if (input.isEmpty) input = '.';
     if (!Platform.isWindows) input = input.replaceAll('\\', '/');
-    final full = p.normalize(p.isAbsolute(input) ? input : p.join(root, input));
+    var base = from ?? root;
+    if (_inAdded.firstMatch(input) case final m?) {
+      final name = m[1]!.toLowerCase();
+      final at = _added.keys.where((n) => n.toLowerCase() == name).firstOrNull;
+      if (at != null) {
+        base = _added[at]!;
+        input = m[2]!.isEmpty ? '.' : m[2]!;
+      }
+    }
+    final full = p.normalize(p.isAbsolute(input) ? input : p.join(base, input));
     _requireInside(full, path);
     // Follow links on the part that exists, so a link cannot lead outside.
     var existing = full;
@@ -61,7 +134,7 @@ class Workspace {
     _requireInside(real, path);
     if (forWrite) {
       final target = p.join(real, p.relative(full, from: existing));
-      for (final part in p.split(p.relative(target, from: root))) {
+      for (final part in p.split(p.relative(target, from: rootOf(target)))) {
         if (part == '.') continue;
         // Names Windows would silently turn into a different file.
         if (Platform.isWindows &&
@@ -78,13 +151,23 @@ class Workspace {
   }
 
   void _requireInside(String full, String shown) {
-    if (!p.equals(full, root) && !p.isWithin(root, full)) {
-      throw ToolError('"$shown" is outside the open folder.');
+    if (rootOf(full) == null) {
+      throw ToolError(_added.isEmpty
+          ? '"$shown" is outside the open folder.'
+          : '"$shown" is outside the folders of this project.');
     }
   }
 
-  String relative(String full) =>
-      p.relative(full, from: root).replaceAll('\\', '/');
+  /// The short path of something in the project, which [resolve] understands.
+  String relative(String full) {
+    for (final MapEntry(key: name, value: at) in _added.entries) {
+      if (p.equals(at, full)) return '$name:/';
+      if (p.isWithin(at, full)) {
+        return '$name:/${p.relative(full, from: at).replaceAll('\\', '/')}';
+      }
+    }
+    return p.relative(full, from: root).replaceAll('\\', '/');
+  }
 
   static bool isSkipped(String name) => skippedDirs.contains(name);
 
@@ -200,9 +283,9 @@ class Workspace {
       throw ToolError('That is not a valid regular expression: ${e.message}');
     }
     final hits = <String>[];
-    final start = resolve(path ?? '.');
     final pending = <FileSystemEntity>[
-      if (File(start).existsSync()) File(start) else Directory(start),
+      for (final start in path == null ? roots.reversed : [resolve(path)])
+        if (File(start).existsSync()) File(start) else Directory(start),
     ];
     while (pending.isNotEmpty && hits.length < 100) {
       final e = pending.removeLast();

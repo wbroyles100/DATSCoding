@@ -2,7 +2,10 @@ import 'workspace.dart';
 
 /// Commands that may run without asking when that is switched on. Left out on
 /// purpose: ones that do not finish and start the program ("flutter run",
-/// "dotnet watch"), and ones that can send things out ("dotnet publish").
+/// "dotnet watch"), ones that can send things out ("dotnet publish"), ones that
+/// bring in new code from the internet, which the next build would then run
+/// ("flutter pub add", "dotnet add package"), and ones that work on a database
+/// or a phone ("dotnet ef", "adb install").
 const defaultBuildCommands = [
   'flutter pub get',
   'flutter analyze',
@@ -24,7 +27,30 @@ const defaultBuildCommands = [
   'dotnet --info',
   'dotnet --version',
   'msbuild',
+  ...buildCommandsSince2,
 ];
+
+/// The default lines that came with the second version of the list.
+const buildCommandsSince2 = [
+  'flutter devices',
+  'flutter gen-l10n',
+  'flutter pub outdated',
+  'adb devices',
+  'git status',
+  'git diff',
+  'git log',
+];
+
+/// What may follow "git status", "git diff" and "git log". These have options
+/// that write files or start other programs, and git also takes shortened
+/// names of options, so only known ones pass.
+final _gitOption = RegExp(r'^(--?|-[spbuvwpM]|-\d+|-n\d*|-U\d+|-u(no|all|normal)|'
+    r'--(short|branch|porcelain(=v?\d)?|long|untracked-files(=\w+)?|ignored|'
+    r'staged|cached|stat|shortstat|numstat|summary|name-only|name-status|'
+    r'compact-summary|check|patch|word-diff|minimal|patience|histogram|'
+    r'ignore-all-space|ignore-space-change|oneline|graph|decorate|all|reverse|'
+    r'merges|no-merges|first-parent|follow|no-color|no-pager|max-count=\d+|'
+    r'(since|until|after|before|author|grep)=.*))$');
 
 const _interpreters = {
   'powershell', 'pwsh', 'cmd', 'bash', 'sh', 'wsl', 'python', 'python3', 'py',
@@ -72,26 +98,38 @@ String? checkBuildLine(String line) {
 /// could do more than that or reach outside the open folder. When in doubt it
 /// says no, and the user is asked. [bash] is for shells where a backslash
 /// changes the next character.
+///
+/// [folder] is where it would run, if that is not the open folder.
 bool isBuildCommand(String command, List<String> allowed, Workspace workspace,
-    {required bool bash}) {
+    {required bool bash, String? folder}) {
   command = command.trim();
   if (allowed.any((line) => _isExactly(line, command))) return true;
   if (bash && command.contains(r'\')) return false;
   final words = _split(command);
   if (words == null || !_program.hasMatch(words.first)) return false;
-  final listed = allowed.any((line) {
-    if (line.trim().isEmpty || _exact(line) != null || checkBuildLine(line) != null) return false;
+  List<String>? listed;
+  for (final line in allowed) {
+    if (line.trim().isEmpty || _exact(line) != null || checkBuildLine(line) != null) continue;
     final want = _split(line.trim())!;
-    if (want.length > words.length) return false;
-    for (var i = 0; i < want.length; i++) {
-      if (want[i].toLowerCase() != words[i].toLowerCase()) return false;
-    }
-    return true;
-  });
-  if (!listed) return false;
+    if (want.length > words.length) continue;
+    final same = want.indexed
+        .every((w) => w.$2.toLowerCase() == words[w.$1].toLowerCase());
+    // The longest one says most about what the user meant.
+    if (same && want.length > (listed?.length ?? 0)) listed = want;
+  }
+  if (listed == null) return false;
   final program = words.first.toLowerCase();
+  if (program == 'git' &&
+      const {'status', 'diff', 'log'}.contains(words.elementAtOrNull(1)?.toLowerCase()) &&
+      words
+          .skip(listed.length)
+          .any((w) => w.startsWith('-') && !_gitOption.hasMatch(w))) {
+    return false;
+  }
   final switches = program == 'msbuild' || program == 'dotnet';
-  return words.skip(1).every((w) => _staysInside(w, workspace, switches));
+  return words
+      .skip(1)
+      .every((w) => _staysInside(w, workspace, folder, switches));
 }
 
 /// The command in a line that starts with "=", which allows only that text.
@@ -108,15 +146,16 @@ bool _isExactly(String line, String command) =>
 /// The line that would let [command] run without asking, or null if it is
 /// covered already or cannot be put on the list.
 String? buildLineFor(String command, List<String> allowed, Workspace workspace,
-    {required bool bash}) {
+    {required bool bash, String? folder}) {
   command = command.trim();
   if (command.isEmpty ||
       command.length > 1000 ||
       _hidden.hasMatch(command) ||
-      isBuildCommand(command, allowed, workspace, bash: bash)) {
+      isBuildCommand(command, allowed, workspace, bash: bash, folder: folder)) {
     return null;
   }
-  return isBuildCommand(command, [command], workspace, bash: bash)
+  return isBuildCommand(command, [command], workspace,
+          bash: bash, folder: folder)
       ? command
       : '= $command';
 }
@@ -166,15 +205,16 @@ final _slashOption = RegExp(
     r'binarylogger|bl)(:|$)',
     caseSensitive: false);
 
-bool _staysInside(String word, Workspace workspace, bool slashOptions) {
+bool _staysInside(
+    String word, Workspace workspace, String? folder, bool slashOptions) {
   if (word.contains('..') || word.contains('~')) return false;
   final option = slashOptions ? _slashOption.firstMatch(word) : null;
   return _valueInside(
-      option == null ? word : word.substring(option.end), workspace);
+      option == null ? word : word.substring(option.end), workspace, folder);
 }
 
 /// Checks the text itself, and each value after "=", ":", or "," in it.
-bool _valueInside(String v, Workspace workspace) {
+bool _valueInside(String v, Workspace workspace, String? folder) {
   if (v.isEmpty) return true;
   if (v.startsWith('/') || v.startsWith(r'\')) return false;
   var path = v;
@@ -190,9 +230,9 @@ bool _valueInside(String v, Workspace workspace) {
     }
   }
   try {
-    workspace.resolve(path);
+    workspace.resolve(path, from: folder);
   } on Exception {
     return false;
   }
-  return rest == null || _valueInside(rest, workspace);
+  return rest == null || _valueInside(rest, workspace, folder);
 }

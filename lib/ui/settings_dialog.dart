@@ -22,6 +22,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
       TextEditingController(text: s.temperature?.toString() ?? '');
   late final _claude = TextEditingController(text: s.claudePath);
   late final _builds = TextEditingController(text: s.buildCommands.join('\n'));
+  late final _minutes = TextEditingController(text: '${s.buildMinutes}');
+  String? _minutesError;
   final _buildsKey = GlobalKey();
   String? _buildsError;
   late String _reasoning = s.reasoning;
@@ -35,6 +37,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
     _temp.dispose();
     _claude.dispose();
     _builds.dispose();
+    _minutes.dispose();
     super.dispose();
   }
 
@@ -58,6 +61,11 @@ class _SettingsDialogState extends State<SettingsDialog> {
       setState(() => _tempError = 'Enter a number from 0 to 2');
       return;
     }
+    final minutes = int.tryParse(_minutes.text.trim());
+    if (minutes == null || minutes < 5 || minutes > 600) {
+      setState(() => _minutesError = 'Enter a number from 5 to 600');
+      return;
+    }
     await s.set('url', _url.text.trim());
     await s.set('token', _token.text.trim());
     await s.set('temperature', temp);
@@ -66,8 +74,9 @@ class _SettingsDialogState extends State<SettingsDialog> {
     await s.set('claudePath', claude.isEmpty ? null : claude);
     final builds = _buildLines;
     // Null keeps following the defaults.
-    await s.set('buildCommands',
+    await s.setBuildCommands(
         listEquals(builds, defaultBuildCommands) ? null : builds);
+    await s.set('buildMinutes', minutes == 30 ? null : minutes);
     await s.set('dark', _dark);
     if (mounted) Navigator.pop(context);
     await widget.state.refreshModels();
@@ -168,6 +177,15 @@ class _SettingsDialogState extends State<SettingsDialog> {
                       },
                       child: const Text('Reset to defaults')),
                 ]),
+            TextField(
+                controller: _minutes,
+                decoration: InputDecoration(
+                    border: const OutlineInputBorder(),
+                    labelText: 'Time limit for builds, in minutes',
+                    errorText: _minutesError,
+                    helperMaxLines: 2,
+                    helperText: 'Local model chats only. Other commands are '
+                        'stopped after 5 minutes.')),
             SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Dark theme'),

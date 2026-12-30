@@ -3,13 +3,16 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 
+import 'background.dart';
 import 'build_commands.dart';
 import 'chat.dart';
 import 'command.dart';
 import 'context_window.dart';
 import 'db/database.dart';
 import 'db/db_tools.dart';
+import 'images.dart';
 import 'lm_client.dart';
 import 'memory.dart';
 import 'settings.dart';
@@ -40,7 +43,18 @@ class Agent extends ChatSession {
     this.memory,
     this.databases,
   }) {
+    background.addListener(notifyListeners);
     _restore();
+  }
+
+  final background = BackgroundCommands();
+  @override
+  List<BackgroundCommand> get running => background.running;
+
+  @override
+  void close() {
+    super.close();
+    background.close();
   }
 
   @override
@@ -60,6 +74,7 @@ class Agent extends ChatSession {
       databases?.allowed(claude: false).isNotEmpty ?? false;
   List<Map<String, dynamic>> get _tools => [
         ...toolSpecs,
+        ...commandSpecs(folders: workspace.added.isNotEmpty),
         if (memory != null) ...memorySpecs,
         if (_hasDatabases) ...databaseSpecs,
       ];
@@ -93,11 +108,73 @@ class Agent extends ChatSession {
       : 'Context: $lastPromptTokens of $contextLength tokens used';
 
   @override
-  Future<void> send(String text) async {
-    if (busy || text.trim().isEmpty) return;
-    history.add({'role': 'user', 'content': text.trim()});
-    items.add(UserItem(text.trim()));
+  bool get takesImages => model()?.vision ?? false;
+  @override
+  String get noImages => 'This model cannot look at images, as far as LM Studio '
+      'says. Choose one with vision, or a Claude chat.';
+
+  @override
+  Future<void> send(String text, {List<ChatImage> images = const []}) async {
+    if (busy || (text.trim().isEmpty && images.isEmpty)) return;
+    if (images.isNotEmpty && !takesImages) {
+      items.add(NoticeItem(noImages, error: true));
+      return notifyListeners();
+    }
+    saveImages(saveFile, images);
+    history.add({
+      'role': 'user',
+      'content': text.trim(),
+      if (images.isNotEmpty) 'images': [for (final i in images) i.name],
+    });
+    items.add(UserItem(text.trim(), images));
     await _run();
+  }
+
+  /// Puts pictures in the form that the server takes. Only the last few are
+  /// sent again each time, because every one needs much of the context.
+  static const _imagesSent = 4, _imageTokens = 1500;
+  List<Message> _withImages(List<Message> messages) {
+    final all = {
+      for (final i in items)
+        if (i is UserItem)
+          for (final image in i.images) image.name: image,
+    };
+    var left = takesImages ? _imagesSent : 0;
+    final out = <Message>[];
+    for (final m in messages.reversed) {
+      final names = m['images'];
+      if (names is! List) {
+        out.add(m);
+        continue;
+      }
+      final shown = <ChatImage>[];
+      for (final n in names) {
+        if (all[n] case final image? when left > 0) {
+          shown.add(image);
+          left--;
+        }
+      }
+      final missing = names.length - shown.length;
+      out.add({
+        'role': m['role'],
+        'content': [
+          {
+            'type': 'text',
+            'text': [
+              if ('${m['content']}'.isNotEmpty) m['content'],
+              if (missing > 0)
+                '[$missing image${missing == 1 ? '' : 's'} left out here]',
+            ].join('\n'),
+          },
+          for (final i in shown)
+            {
+              'type': 'image_url',
+              'image_url': {'url': 'data:${i.mime};base64,${base64Encode(i.bytes)}'},
+            },
+        ],
+      });
+    }
+    return out.reversed.toList();
   }
 
   @override
@@ -227,8 +304,11 @@ class Agent extends ChatSession {
     try {
       final system = {'role': 'system', 'content': _systemPrompt()};
       final reserve = (contextLength ~/ 4).clamp(1024, 16384);
+      final images = history.fold(
+          0, (n, m) => n + ((m['images'] as List?)?.length ?? 0));
       final budget = contextLength -
           reserve -
+          (takesImages ? images.clamp(0, _imagesSent) * _imageTokens : 0) -
           estimateTokens(system) -
           estimateTokens(_tools);
       if (budget < 1000) {
@@ -240,7 +320,7 @@ class Agent extends ChatSession {
       final effort = settings.reasoning;
       final r = await client().chat(
         model: m?.id ?? settings.model,
-        messages: [system, ...fitHistory(history, budget)],
+        messages: [system, ..._withImages(fitHistory(history, budget))],
         tools: _tools,
         temperature: settings.temperature,
         reasoningEffort:
@@ -380,34 +460,86 @@ class Agent extends ChatSession {
             approve: () async => await _approve(item) == Approval.once,
             cancel: _cancel.future);
         return await call.run() ?? _declined(item);
-      case 'run_command':
+      case 'run_command' || 'start_command':
         final command = stringArg(a, 'command');
-        if (_allowedCommands.contains(command)) {
+        final folder = workspace.resolve(a['folder']?.toString() ?? '.');
+        if (!Directory(folder).existsSync()) {
+          throw ToolError('There is no folder "${a['folder']}".');
+        }
+        final elsewhere = !p.equals(folder, workspace.root);
+        final start = item.name == 'start_command';
+        if (start || elsewhere) {
+          item.title = '${start ? 'Start' : 'Run'} $command'
+              '${elsewhere ? '   (in ${workspace.relative(folder)})' : ''}';
+        }
+        final key = '${start ? 'start' : 'run'}\n$folder\n$command';
+        final bash = !Platform.isWindows;
+        final list = settings.buildCommands;
+        if (_allowedCommands.contains(key)) {
           // Allowed earlier in this chat.
         } else if (settings.autoRunBuilds &&
-            isBuildCommand(command, settings.buildCommands, workspace,
-                bash: !Platform.isWindows)) {
+            isBuildCommand(command, list, workspace,
+                bash: bash, folder: folder)) {
           item.unasked = true;
           notifyListeners();
         } else {
-          item.listLine = buildLineFor(
-              command, settings.buildCommands, workspace,
-              bash: !Platform.isWindows);
+          item.listLine = buildLineFor(command, list, workspace,
+              bash: bash, folder: folder);
           final ok = await _approve(item);
           if (ok == Approval.declined) return _declined(item);
-          if (ok == Approval.always) _allowedCommands.add(command);
+          if (ok == Approval.always) _allowedCommands.add(key);
           if (ok == Approval.listed && item.listLine != null) {
             item.note = await settings.addBuildCommand(item.listLine!);
           }
         }
-        final out = await runCommand(command, workspace.root,
+        if (start) {
+          final c = await background.start(command, folder);
+          return c.read(const Duration(seconds: 5), _cancel.future);
+        }
+        final out = await runCommand(command, folder,
+            timeout: timeLimit(command, settings.buildMinutes),
             cancel: _cancel.future);
         onFilesChanged?.call();
         return out;
+      case 'read_output':
+        final c = background.find(intArg(a, 'id'));
+        item.title = 'Read the output of ${c.command}';
+        final out = await c.read(
+            Duration(seconds: (intArg(a, 'wait_seconds') ?? 5).clamp(0, 60)),
+            _cancel.future);
+        onFilesChanged?.call();
+        return out;
+      case 'send_input':
+        final c = background.find(intArg(a, 'id'));
+        final text = stringArg(a, 'text');
+        item
+          ..title = 'Send "${_visible(text)}" to ${c.command}'
+          ..canAlways = false;
+        final key = c.isFlutterKey(text.trim());
+        if (!key && await _approve(item) == Approval.declined) {
+          return _declined(item);
+        }
+        await c.send(key || c.isFlutterRun ? text.trim() : '$text\n');
+        return c.read(const Duration(seconds: 5), _cancel.future);
+      case 'stop_command':
+        final c = background.find(intArg(a, 'id'));
+        item.title = 'Stop ${c.command}';
+        await c.stop();
+        return c.read(Duration.zero, _cancel.future);
       default:
         throw ToolError('There is no tool called "${item.name}".');
     }
   }
+
+  /// Line ends and control codes must not hide in a question.
+  static String _visible(String s) => s.replaceAllMapped(
+      RegExp('[\x00-\x1f\x7f-\x9f]'),
+      (m) => switch (m[0]) {
+            '\n' => r'\n',
+            '\r' => r'\r',
+            '\t' => r'\t',
+            final c => '\\x${c!.codeUnitAt(0).toRadixString(16).padLeft(2, '0')}',
+          });
 
   Future<String> _remember(
       ToolItem item, String? Function(String? now) plan) async {
@@ -456,6 +588,10 @@ class Agent extends ChatSession {
           'change anything. Never guess what a file contains.')
       ..writeln('Paths are relative to the project folder. Commands run in '
           '$shell.')
+      ..write(workspace.added.isEmpty
+          ? ''
+          : 'The project has more folders. Their paths start with their name: '
+              '${workspace.added.keys.map((n) => '"$n:/"').join(', ')}.\n')
       ..writeln('Make the smallest change that does what was asked, in the '
           'style of the existing code. Use edit_file for changes and '
           'write_file for new files.')
@@ -528,7 +664,7 @@ class Agent extends ChatSession {
         final text = m['content']?.toString() ?? '';
         switch (m['role']) {
           case 'user':
-            items.add(UserItem(text));
+            items.add(UserItem(text, loadImages(f, m['images'])));
           case 'assistant':
             if (text.isNotEmpty) {
               items.add(AssistantItem()

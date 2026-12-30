@@ -7,6 +7,7 @@ import '../core/db/db_tools.dart';
 import '../core/diff.dart';
 import '../core/tools.dart';
 import 'common.dart';
+import 'markdown.dart';
 import 'theme.dart';
 
 class ToolCard extends StatefulWidget {
@@ -132,6 +133,12 @@ class _ToolCardState extends State<ToolCard> {
                 child: Text(
                     'This may change data. ${_lines(item.details)}',
                     style: small)),
+          if (waiting && item.kind == ToolKind.plan)
+            Container(
+                constraints: const BoxConstraints(maxHeight: 420),
+                padding: const EdgeInsets.fromLTRB(10, 0, 10, 4),
+                child: SingleChildScrollView(
+                    child: Markdown('${item.args['plan'] ?? ''}'))),
           if (open && item.result.isNotEmpty) _text(item.result),
           if (waiting && item.kind == ToolKind.question)
             _Questions(item, chat)
@@ -148,21 +155,26 @@ class _ToolCardState extends State<ToolCard> {
                     child: Text(switch (item.kind) {
                       _ when item.memory => 'Save',
                       ToolKind.edit => 'Apply',
+                      ToolKind.command when item.name == 'send_input' => 'Send',
                       ToolKind.command || ToolKind.database => 'Run',
+                      ToolKind.plan => 'Start work',
                       _ => 'Allow',
                     })),
                 if (item.canAlways) OutlinedButton(
                     onPressed: () => chat.answer(item, Approval.always),
-                    child: Text(change != null
-                        ? 'Apply, and stop asking for edits'
-                        : 'Run, and allow this command in this chat')),
+                    child: Text(item.alwaysLabel ??
+                        (change != null
+                            ? 'Apply, and stop asking for edits'
+                            : 'Run, and allow this command in this chat'))),
                 if (item.listLine != null)
                   OutlinedButton(
                       onPressed: () => chat.answer(item, Approval.listed),
                       child: const Text('Run, and add to command list')),
                 TextButton(
                     onPressed: () => chat.answer(item, Approval.declined),
-                    child: const Text('Decline')),
+                    child: Text(item.kind == ToolKind.plan
+                        ? 'Keep planning'
+                        : 'Decline')),
               ]),
                     if (item.listLine case final line?)
                       Text(
