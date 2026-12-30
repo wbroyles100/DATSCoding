@@ -1,0 +1,518 @@
+import 'dart:ui' show AppExitResponse;
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../app_state.dart';
+import '../core/chat.dart';
+import '../core/lm_client.dart';
+import 'chat.dart';
+import 'common.dart';
+import 'databases_dialog.dart';
+import 'editor.dart';
+import 'file_tree.dart';
+import 'memory_dialog.dart';
+import 'settings_dialog.dart';
+import 'split.dart';
+import 'tab_strip.dart';
+import 'theme.dart';
+
+class Home extends StatefulWidget {
+  const Home(this.state, {super.key});
+  final AppState state;
+  @override
+  State<Home> createState() => _HomeState();
+}
+
+class _HomeState extends State<Home> {
+  AppState get state => widget.state;
+  late final AppLifecycleListener _exit;
+  bool _asking = false;
+  int _focusRequest = 0;
+
+  // Set only while a divider is being dragged.
+  double? _treeWidth;
+  double? _editorShare;
+  double _dragFrom = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final notice = state.notice;
+      state.notice = null;
+      if (!mounted || notice == null) return;
+      showDialog<void>(
+          context: context,
+          builder: (context) => AlertDialog(
+                  content: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 480),
+                      child: SelectableText(notice)),
+                  actions: [
+                    FilledButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('OK')),
+                  ]));
+    });
+    _exit = AppLifecycleListener(onExitRequested: () async {
+      // A second click on the window's close button must not ask twice.
+      if (_asking) return AppExitResponse.cancel;
+      _asking = true;
+      try {
+        if (!await _mayDiscardAll()) return AppExitResponse.cancel;
+        if (state.chats.any((c) => c.busy) &&
+            (!mounted ||
+                !await confirm(context, 'Stop the running chats?',
+                    'A chat is still working.', 'Stop and close'))) {
+          return AppExitResponse.cancel;
+        }
+      } finally {
+        _asking = false;
+      }
+      await state.stopChats();
+      return AppExitResponse.exit;
+    });
+  }
+
+  @override
+  void dispose() {
+    _exit.dispose();
+    super.dispose();
+  }
+
+  /// Asks before the unsaved edits in every tab are lost.
+  Future<bool> _mayDiscardAll() async {
+    final unsaved = state.unsaved;
+    if (unsaved.isEmpty) return true;
+    return confirm(
+        context,
+        'Discard your edits?',
+        'These files have changes you have not saved:\n\n'
+            '${unsaved.map((f) => f.path).join('\n')}',
+        'Discard');
+  }
+
+  Future<void> _pickFolder() async {
+    final dir = await getDirectoryPath(confirmButtonText: 'Open');
+    if (dir != null) await _openFolder(dir);
+  }
+
+  Future<void> _openFolder(String dir) async {
+    if (!mounted || !await _mayDiscardAll()) return;
+    final error = await state.openFolder(dir);
+    if (mounted) showMessage(context, error);
+  }
+
+  void _focusEditor() => setState(() => _focusRequest++);
+
+  void _openFile(String path) {
+    final error = state.openFile(path);
+    showMessage(context, error);
+    if (error == null) _focusEditor();
+  }
+
+  void _selectFile(OpenFile f) {
+    state.selectFile(f);
+    _focusEditor();
+  }
+
+  void _cycleFile(int step) {
+    state.cycleFile(step);
+    _focusEditor();
+  }
+
+  Future<void> _closeFile(OpenFile f) async {
+    if (f.dirty &&
+        !await confirm(context, 'Discard your edits?',
+            '${f.path} has changes you have not saved.', 'Discard')) {
+      return;
+    }
+    if (!mounted) return;
+    state.closeFile(f);
+    _focusEditor();
+  }
+
+  Future<void> _save() async {
+    final f = state.file;
+    if (f == null || !f.dirty) return;
+    if (state.diskChanged(f) &&
+        !await confirm(
+            context,
+            'Overwrite the newer file?',
+            '${f.path} was changed or deleted on disk after you opened it. '
+                'Saving replaces that version with yours.',
+            'Overwrite')) {
+      return;
+    }
+    // The tab may have gone while the question was open.
+    if (!mounted || !state.files.contains(f)) return;
+    showMessage(context, state.saveFile(f));
+  }
+
+  Future<void> _closeChat(ChatSession c) async {
+    if (c.busy || c.items.isNotEmpty) {
+      final go = await confirm(
+          context,
+          c.busy ? 'Stop and close this chat?' : 'Close this chat?',
+          '"${c.title}" will be removed from the app. '
+              'Your files stay as they are.',
+          c.busy ? 'Stop and close' : 'Close chat');
+      if (!go) return;
+    }
+    state.closeChat(c);
+  }
+
+  Future<void> _loadModel(LmModel m) async {
+    final max = m.maxContextLength ?? 131072;
+    final sizes = [8192, 16384, 32768, 65536, 131072, 262144]
+        .where((s) => s <= max)
+        .toList();
+    if (sizes.isEmpty) sizes.add(max);
+    var size = sizes.contains(state.settings.contextLength)
+        ? state.settings.contextLength
+        : sizes.last;
+    final go = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Load ${m.name}'),
+        content: SizedBox(
+          width: 400,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text('A longer context lets the model see more of your '
+                'project, but needs more memory.'),
+            const SizedBox(height: 14),
+            DropdownButtonFormField<int>(
+              initialValue: size,
+              decoration: const InputDecoration(
+                  border: OutlineInputBorder(),
+                  labelText: 'Context length in tokens'),
+              items: [
+                for (final s in sizes)
+                  DropdownMenuItem(value: s, child: Text('$s')),
+              ],
+              onChanged: (v) => size = v ?? size,
+            ),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancel')),
+          FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Load')),
+        ],
+      ),
+    );
+    if (go != true) return;
+    await state.settings.set('context', size);
+    final error = await state.loadModel(m, size);
+    if (mounted) showMessage(context, error);
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+        listenable: state,
+        builder: (context, _) => Scaffold(
+          body: Column(children: [
+            Shade.panel(child: _bar(context)),
+            const Divider(height: 1),
+            ?_banner(context),
+            Expanded(
+                child: state.workspace == null
+                    ? _welcome(context)
+                    : _shortcuts(_work(context))),
+          ]),
+        ),
+      );
+
+  /// Keys for the open files. The scope keeps them working after a click
+  /// somewhere that takes the keyboard away from the text fields.
+  Widget _shortcuts(Widget child) => CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyS, control: true): _save,
+          const SingleActivator(LogicalKeyboardKey.keyW, control: true): () {
+            final f = state.file;
+            if (f != null) _closeFile(f);
+          },
+          const SingleActivator(LogicalKeyboardKey.tab, control: true): () =>
+              _cycleFile(1),
+          const SingleActivator(LogicalKeyboardKey.tab,
+              control: true, shift: true): () => _cycleFile(-1),
+        },
+        child: FocusScope(autofocus: true, child: child),
+      );
+
+  void _memory() => showDialog<void>(
+      context: context, builder: (_) => MemoryDialog(state));
+
+  void _databases() => showDialog<void>(
+      context: context, builder: (_) => DatabasesDialog(state.databases!));
+
+  Widget _bar(BuildContext context) => ListenableBuilder(
+      listenable: Listenable.merge(state.chats),
+      builder: (context, _) => _barRow(context));
+
+  Widget _barRow(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final (dot, label) = switch (state.link) {
+      Link.online => (Colors.green, 'Connected'),
+      Link.checking => (scheme.outline, 'Connecting…'),
+      Link.offline => (scheme.error, 'Not connected'),
+    };
+    final busy = state.chats.any((c) => c.busy && c.kind == 'local');
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: Row(children: [
+        TextButton.icon(
+            onPressed: _pickFolder,
+            icon: const Icon(Icons.folder_open, size: 18),
+            label: const Text('Open folder')),
+        if (state.workspace != null)
+          MenuAnchor(
+            menuChildren: [
+              MenuItemButton(
+                  onPressed: () => state.newChat('local'),
+                  child: const Text('Local model')),
+              MenuItemButton(
+                  onPressed: () => state.newChat('claude'),
+                  child: const Text('Claude (runs Claude Code)')),
+            ],
+            builder: (context, menu, _) => TextButton.icon(
+                onPressed: () => menu.isOpen ? menu.close() : menu.open(),
+                icon: const Icon(Icons.add_comment_outlined, size: 18),
+                label: const Text('New chat')),
+          ),
+        if (state.memory != null)
+          Tooltip(
+            message: 'What the models remember on this PC',
+            child: MediaQuery.widthOf(context) < 800
+                ? IconButton(
+                    onPressed: _memory,
+                    icon: const Icon(Icons.bookmark_border, size: 18))
+                : TextButton.icon(
+                    onPressed: _memory,
+                    icon: const Icon(Icons.bookmark_border, size: 18),
+                    label: const Text('Memory')),
+          ),
+        if (state.databases != null)
+          Tooltip(
+            message: 'Databases that chats may use',
+            // In a small window the picture has to do.
+            child: MediaQuery.widthOf(context) < 1000
+                ? IconButton(
+                    onPressed: _databases,
+                    icon: const Icon(Icons.storage_outlined, size: 18))
+                : TextButton.icon(
+                    onPressed: _databases,
+                    icon: const Icon(Icons.storage_outlined, size: 18),
+                    label: const Text('Databases')),
+          ),
+        Expanded(
+          child: Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+        Icon(Icons.circle, size: 10, color: dot),
+        const SizedBox(width: 6),
+        Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+        const SizedBox(width: 12),
+        if (state.models.isNotEmpty)
+          Flexible(flex: 3, child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 340),
+            child: DropdownButton<String>(
+              isExpanded: true,
+              value: state.model?.id,
+              underline: const SizedBox(),
+              items: [
+                for (final m in state.models)
+                  DropdownMenuItem(
+                      value: m.id,
+                      child: Text('${m.name}${m.loaded ? ' (loaded)' : ''}',
+                          overflow: TextOverflow.ellipsis)),
+              ],
+              onChanged:
+                  busy ? null : (v) => state.settings.set('model', v),
+            ),
+          )),
+          ]),
+        ),
+        IconButton(
+            tooltip: 'Check the connection again',
+            onPressed: state.refreshModels,
+            icon: const Icon(Icons.refresh, size: 20)),
+        IconButton(
+            tooltip: 'Settings',
+            onPressed: () => showDialog<void>(
+                context: context, builder: (_) => SettingsDialog(state)),
+            icon: const Icon(Icons.settings_outlined, size: 20)),
+      ]),
+    );
+  }
+
+  Widget? _banner(BuildContext context) {
+    // These are about LM Studio, which Claude does not need.
+    if (state.chat?.kind == 'claude') return null;
+    final m = state.model;
+    final (String, Widget?)? content;
+    if (state.loadingModel) {
+      content = ('Loading the model. A large one can take a few minutes.', null);
+    } else if (state.link == Link.offline) {
+      content = (
+        state.linkError ?? 'Not connected.',
+        TextButton(
+            onPressed: state.refreshModels, child: const Text('Try again'))
+      );
+    } else if (state.link == Link.online && state.models.isEmpty) {
+      content = ('LM Studio has no chat models yet. Download one there.', null);
+    } else if (m != null && !m.loaded && m.maxContextLength != null) {
+      content = (
+        '${m.name} is not loaded.',
+        TextButton(onPressed: () => _loadModel(m), child: const Text('Load'))
+      );
+    } else if (m != null && (m.contextLength ?? 16384) < 16384) {
+      content = (
+        '${m.name} is loaded with a context of only ${m.contextLength} tokens. '
+            'Coding works better with 16384 or more. Unload it in LM Studio, '
+            'then load it again here.',
+        null
+      );
+    } else {
+      content = null;
+    }
+    if (content == null) return null;
+    final (text, action) = content;
+    return Container(
+      width: double.infinity,
+      color: Theme.of(context).colorScheme.tertiaryContainer,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(children: [Expanded(child: Text(text)), ?action]),
+    );
+  }
+
+  Widget _welcome(BuildContext context) => Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('Open a folder to start',
+                style: Theme.of(context).textTheme.headlineSmall),
+            const SizedBox(height: 16),
+            FilledButton.icon(
+                onPressed: _pickFolder,
+                icon: const Icon(Icons.folder_open),
+                label: const Text('Open folder')),
+            const SizedBox(height: 20),
+            for (final f in state.settings.recent)
+              ListTile(
+                  dense: true,
+                  leading: const Icon(Icons.history, size: 18),
+                  title: Text(f, overflow: TextOverflow.ellipsis),
+                  onTap: () => _openFolder(f)),
+          ]),
+        ),
+      );
+
+  Widget _chats() => Column(children: [
+        SizedBox(
+          height: 36,
+          child: Shade.panel(child: ListenableBuilder(
+            listenable: Listenable.merge(state.chats),
+            builder: (context, _) => TabStrip<ChatSession>(
+              tabs: state.chats,
+              active: state.chat,
+              info: (_, c) => TabInfo(c.title,
+                  name: c.title,
+                  tooltip: '${c.title}'
+                      '${c.kind == 'claude' ? ' (Claude)' : ' (local model)'}'
+                      '${c.waiting ? ' – needs your answer' : c.busy ? ' – working' : ''}',
+                  mark: c.waiting
+                      ? Icons.front_hand_outlined
+                      : c.busy
+                          ? Icons.more_horiz
+                          : null),
+              onSelect: state.selectChat,
+              onClose: _closeChat,
+            ),
+          )),
+        ),
+        const Divider(height: 1),
+        Expanded(
+          // Kept alive, like the open files, so that drafts are not lost.
+          child: Stack(fit: StackFit.expand, children: [
+            for (final c in state.chats)
+              Offstage(
+                key: ObjectKey(c),
+                offstage: c != state.chat,
+                child: TickerMode(
+                  enabled: c == state.chat,
+                  child: ExcludeFocus(
+                    excluding: c != state.chat,
+                    child: ChatPane(state, c, active: c == state.chat),
+                  ),
+                ),
+              ),
+          ]),
+        ),
+      ]);
+
+  Widget _work(BuildContext context) {
+    final settings = state.settings;
+    return LayoutBuilder(builder: (context, size) {
+      final total = size.maxWidth;
+      final panes = PaneWidths(total,
+          tree: total > 700 ? _treeWidth ?? settings.treeWidth : null,
+          editorShare:
+              state.file == null ? null : _editorShare ?? settings.editorShare);
+      return Row(children: [
+        if (total > 700) ...[
+          SizedBox(
+              width: panes.tree,
+              child:
+                  Shade.panel(child: FileTree(state, onOpen: _openFile))),
+          SplitHandle(
+            key: const ValueKey('tree handle'),
+            onStart: () => _dragFrom = panes.tree,
+            onDrag: (dx) => setState(() => _treeWidth =
+                PaneWidths(total,
+                        tree: _dragFrom + dx,
+                        editorShare:
+                            state.file == null ? null : settings.editorShare)
+                    .tree),
+            onEnd: () async {
+              // Saved once, at the end, not on every movement.
+              final w = _treeWidth;
+              if (w != null) await settings.set('treeWidth', w);
+              _treeWidth = null;
+            },
+            onReset: () => settings.set('treeWidth', null),
+          ),
+        ],
+        Expanded(
+            key: const ValueKey('chat'),
+            child: _chats()),
+        if (state.file != null) ...[
+          SplitHandle(
+            key: const ValueKey('editor handle'),
+            onStart: () => _dragFrom = panes.editor,
+            onDrag: (dx) => setState(() => _editorShare = PaneWidths(total,
+                        tree: total > 700 ? settings.treeWidth : null,
+                        editorShare: (_dragFrom - dx) / total)
+                    .editor /
+                total),
+            onEnd: () async {
+              final s = _editorShare;
+              if (s != null) await settings.set('editorShare', s);
+              _editorShare = null;
+            },
+            onReset: () => settings.set('editorShare', null),
+          ),
+          SizedBox(
+              width: panes.editor,
+              child: Editor(state,
+                  onSelect: _selectFile,
+                  onClose: _closeFile,
+                  onSave: _save,
+                  focusRequest: _focusRequest)),
+        ],
+      ]);
+    });
+  }
+}
