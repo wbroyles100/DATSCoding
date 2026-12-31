@@ -257,6 +257,48 @@ class Workspace {
     ], flush: true);
   }
 
+  static final _badName = RegExp(r'[<>:"/\\|?*\x00-\x1f]');
+
+  /// Names that mean a device in Windows, also with an ending.
+  static final _device = RegExp(
+      r'^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3])'
+      r' *(\..*)?$',
+      caseSensitive: false);
+
+  /// Makes one folder called [name] in the folder [parent], and returns its
+  /// full path. Never touches what is there.
+  String newFolder(String parent, String name) {
+    if (name.trim().isEmpty) throw ToolError('Enter a name.');
+    if (_badName.hasMatch(name)) {
+      throw ToolError(r'A name cannot have any of these: \ / : * ? " < > |');
+    }
+    if (name.endsWith('.') || name.endsWith(' ')) {
+      throw ToolError('A name cannot end with a dot or a space.');
+    }
+    if (_device.hasMatch(name)) {
+      throw ToolError('Windows keeps the name "$name" for itself.');
+    }
+    if (name.length > 255) throw ToolError('This name is too long.');
+    if (name.toLowerCase() == '.git') {
+      throw ToolError('A folder called .git cannot be made here.');
+    }
+    if (!Directory(parent).existsSync()) {
+      throw ToolError('"${p.basename(parent)}" is not there any more.');
+    }
+    final full = resolve(p.join(parent, name), forWrite: true);
+    if (FileSystemEntity.typeSync(full, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      throw ToolError('There is already something called "$name".');
+    }
+    try {
+      Directory(full).createSync();
+    } on FileSystemException catch (e) {
+      throw ToolError('The folder could not be made: '
+          '${e.osError?.message ?? e.message}');
+    }
+    return full;
+  }
+
   String readNumbered(String path, int? from, int? to) {
     final lines = readText(path).text.split('\n');
     final start = (from ?? 1).clamp(1, lines.length);

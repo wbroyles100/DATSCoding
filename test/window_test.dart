@@ -10,6 +10,7 @@ import 'package:dats_coding/app_state.dart' hide Link;
 import 'package:dats_coding/core/background.dart';
 import 'package:dats_coding/core/chat.dart';
 import 'package:dats_coding/core/claude_chat.dart';
+import 'package:dats_coding/core/explorer.dart';
 import 'package:dats_coding/core/images.dart';
 import 'package:dats_coding/core/settings.dart';
 import 'package:dats_coding/main.dart';
@@ -135,6 +136,146 @@ void main() {
     expect(find.text('Program.cs'), findsNothing);
     expect(state.files, isEmpty);
     expect(File(p.join(tmp.path, 'api', 'Program.cs')).existsSync(), isTrue);
+  });
+
+  testWidgets('a right-click opens File Explorer', (t) async {
+    final api = p.join(tmp.path, 'api');
+    state.addFolder(api);
+    final asked = <String>[];
+    state.explorer = (full) async => asked.add(full);
+    await show(t);
+    Future<void> right(Offset at) async {
+      await t.tapAt(at, buttons: kSecondaryButton);
+      await t.pumpAndSettle();
+      expect(find.text('Open in File Explorer'), findsOne);
+    }
+
+    Future<void> pick() async {
+      await t.tap(find.text('Open in File Explorer'));
+      await t.pumpAndSettle();
+    }
+
+    final app = state.workspace!.root;
+    for (final (at, want) in [
+      (t.getCenter(find.text('lib')), p.join(app, 'lib')),
+      (t.getCenter(find.text('pubspec.yaml')), p.join(app, 'pubspec.yaml')),
+      (t.getCenter(find.text('api')), api),
+      (t.getCenter(find.text('Program.cs')), p.join(api, 'Program.cs')),
+      (const Offset(100, 700), app), // Below the lines.
+      (t.getCenter(find.text('app').first), app),
+    ]) {
+      await right(at);
+      if (want == api) await shot(t, 'explorer');
+      await pick();
+      expect(asked.last, want);
+    }
+    expect(asked, hasLength(6));
+    // Nothing was opened or unfolded, and the menu can be left.
+    expect(state.files, isEmpty);
+    expect(find.text('main.dart'), findsNothing);
+    await right(t.getCenter(find.text('lib')));
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(asked, hasLength(6));
+
+    // From the keyboard.
+    for (final shift in [true, false]) {
+      Focus.of(t.element(find.text('pubspec.yaml'))).requestFocus();
+      await t.pumpAndSettle();
+      if (shift) await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await t.sendKeyEvent(
+          shift ? LogicalKeyboardKey.f10 : LogicalKeyboardKey.contextMenu);
+      if (shift) await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await t.pumpAndSettle();
+      await pick();
+      expect(asked.removeLast(), p.join(app, 'pubspec.yaml'));
+    }
+
+    // One that is gone gives a message, and leaves the list.
+    state.explorer = openInExplorer;
+    disk('pubspec.yaml').deleteSync();
+    await right(t.getCenter(find.text('pubspec.yaml')));
+    await pick();
+    await settle(t);
+    expect(find.textContaining('is not there any more'), findsOne);
+    expect(find.text('pubspec.yaml'), findsNothing);
+  });
+
+  testWidgets('a right-click makes a subfolder', (t) async {
+    final api = p.join(tmp.path, 'api');
+    state.addFolder(api);
+    for (var i = 0; i < 60; i++) {
+      disk('lib/f${'$i'.padLeft(2, '0')}.txt').writeAsStringSync('');
+    }
+    await show(t);
+    Future<void> ask(Offset at) async {
+      await t.tapAt(at, buttons: kSecondaryButton);
+      await t.pumpAndSettle();
+      await t.tap(find.text('New subfolder…'));
+      await t.pumpAndSettle();
+    }
+
+    final box =
+        find.descendant(of: find.byType(AlertDialog), matching: find.byType(TextField));
+    Future<void> enter(String name) async {
+      await t.enterText(box, name);
+      await t.testTextInput.receiveAction(TextInputAction.done);
+      await t.pumpAndSettle();
+    }
+
+    Color? mark(String name) => t
+        .widget<Material>(find
+            .ancestor(of: find.text(name), matching: find.byType(Material))
+            .first)
+        .color;
+
+    // In a folder, which unfolds; the new one is marked and in view.
+    await ask(t.getCenter(find.text('lib')));
+    await enter('');
+    expect(find.text('Enter a name.'), findsOne);
+    await enter('F00.TXT');
+    expect(find.textContaining('already something called'), findsOne);
+    await shot(t, 'new_folder');
+    await enter('zz');
+    expect(box, findsNothing);
+    expect(Directory(disk('lib/zz').path).existsSync(), isTrue);
+    expect(find.text('zz').hitTestable(), findsOne);
+    expect(mark('zz'), isNot(Colors.transparent));
+    await shot(t, 'new_folder_made');
+    await t.tap(find.text('zz'));
+    await t.pumpAndSettle();
+    expect(mark('zz'), Colors.transparent);
+
+    // At a file, it goes beside it; folders come first in the list.
+    await ask(t.getCenter(find.text('f00.txt')));
+    await enter('aa');
+    expect(Directory(disk('lib/aa').path).existsSync(), isTrue);
+    expect(find.text('aa').hitTestable(), findsOne);
+    await t.tap(find.text('lib'));
+    await t.pumpAndSettle();
+
+    // An added folder that is folded up, a file in it, and below the lines.
+    await t.tap(find.text('api'));
+    await t.pumpAndSettle();
+    await ask(t.getCenter(find.text('api')));
+    await enter('one');
+    expect(Directory(p.join(api, 'one')).existsSync(), isTrue);
+    expect(find.text('one'), findsOne);
+    await ask(t.getCenter(find.text('Program.cs')));
+    await enter('two');
+    expect(Directory(p.join(api, 'two')).existsSync(), isTrue);
+    await ask(const Offset(100, 700));
+    await t.enterText(box, 'top');
+    await t.tap(find.text('Create'));
+    await t.pumpAndSettle();
+    expect(Directory(disk('top').path).existsSync(), isTrue);
+
+    await ask(t.getCenter(find.text('top')));
+    await t.enterText(box, 'no');
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(box, findsNothing);
+    expect(Directory(disk('top').path).listSync(), isEmpty);
   });
 
   testWidgets('a running command has one line, and closing asks', (t) async {

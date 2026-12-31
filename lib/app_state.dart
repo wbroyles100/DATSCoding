@@ -8,6 +8,7 @@ import 'core/agent.dart';
 import 'core/claude_chat.dart';
 import 'core/claude_program.dart';
 import 'core/db/database.dart';
+import 'core/explorer.dart';
 import 'core/images.dart';
 import 'core/lm_client.dart';
 import 'core/memory.dart';
@@ -86,6 +87,20 @@ class AppState extends ChangeNotifier {
 
   /// Replaces the search for Claude Code in tests.
   final ClaudeProgram? Function()? findClaude;
+
+  /// Opens a file or folder in File Explorer. Tests replace it.
+  Future<void> Function(String full) explorer = openInExplorer;
+
+  /// Returns a message when that is not possible.
+  Future<String?> showInExplorer(String full) async {
+    try {
+      await explorer(full);
+      return null;
+    } on ToolError catch (e) {
+      filesChanged();
+      return e.message;
+    }
+  }
 
   Workspace? workspace;
 

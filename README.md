@@ -212,6 +212,8 @@ changes keeps yours, and the app warns you before saving over the newer file.
 - **Images:** PNG, JPEG, GIF, WebP, BMP, and ICO files up to 40 MB are shown.
   Ctrl+wheel zooms, and dragging moves.
 
+Right-click in the list for **New subfolder…** and **Open in File Explorer**.
+
 Drag the lines between the file list, chat, and editor to resize them.
 Double-click a line to reset it.
 
@@ -329,6 +331,7 @@ For a new version, raise `version` in `pubspec.yaml` and add an entry to
   - `command.dart`, `background.dart`, `build_commands.dart`: running commands, ones
     that keep running, and the command list
   - `images.dart`, `clipboard.dart`: images in chats
+  - `explorer.dart`: opens File Explorer
   - `memory.dart`, `settings.dart`, `settings_file.dart`: memory and settings
   - `old_data.dart`: brings the data over from the old name
   - [`db`](lib/core/db): databases. `sql_check.dart` decides what runs without

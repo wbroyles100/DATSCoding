@@ -1,10 +1,13 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
 import '../app_state.dart';
 import '../core/workspace.dart';
+import 'common.dart';
+import 'new_folder_dialog.dart';
 
 class FileTree extends StatefulWidget {
   const FileTree(this.state,
@@ -27,8 +30,19 @@ class _FileTreeState extends State<FileTree> {
 
   /// Added folders that are folded up. A new one shows its files.
   final Set<String> _folded = {};
+
+  /// The folder that was just made here. It is marked until the next click.
+  String? _made;
+  final _scroll = ScrollController();
+  static const _lineHeight = 26.0;
   int _revision = -1;
   String? _root;
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
 
   void _read() {
     final ws = widget.state.workspace!;
@@ -49,6 +63,66 @@ class _FileTreeState extends State<FileTree> {
       _rows.add((Directory(root), -1));
       if (!_folded.contains(root)) walk(root, 0);
     }
+  }
+
+  /// Gives [child] the right-click menu for the file or folder [full]. The menu
+  /// key and Shift+F10 open it too. New folders are made in [folder].
+  Widget _menu(String full, Widget child, {String? folder}) => Builder(builder: (context) {
+        void open([Offset? at]) => _showMenu(context, full, folder ?? full, at);
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.contextMenu): open,
+            const SingleActivator(LogicalKeyboardKey.f10, shift: true): open,
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onSecondaryTapUp: (d) => open(d.globalPosition),
+            child: child,
+          ),
+        );
+      });
+
+  Future<void> _showMenu(
+      BuildContext line, String full, String folder, Offset? at) async {
+    final screen =
+        Navigator.of(line).overlay!.context.findRenderObject()! as RenderBox;
+    final box = line.findRenderObject()! as RenderBox;
+    final spot =
+        screen.globalToLocal(at ?? box.localToGlobal(const Offset(24, 24)));
+    final go = await showMenu<String>(
+      context: line,
+      position:
+          RelativeRect.fromRect(spot & Size.zero, Offset.zero & screen.size),
+      items: const [
+        PopupMenuItem(value: 'new', height: 36, child: Text('New subfolder…')),
+        PopupMenuItem(
+            value: 'explorer', height: 36, child: Text('Open in File Explorer')),
+      ],
+    );
+    if (go == 'new' && mounted) return _newFolder(folder);
+    if (go != 'explorer') return;
+    final problem = await widget.state.showInExplorer(full);
+    if (mounted) showMessage(context, problem);
+  }
+
+  Future<void> _newFolder(String parent) async {
+    final made =
+        await newFolder(context, widget.state.workspace!, parent);
+    if (made == null || !mounted) return;
+    _folded.remove(parent);
+    _open.add(parent);
+    _made = made;
+    widget.state.filesChanged();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final i = _rows.indexWhere((r) => r.$1.path == made);
+      if (i < 0 || !_scroll.hasClients) return;
+      final at = _scroll.position;
+      final top = i * _lineHeight;
+      if (top < at.pixels || top + _lineHeight > at.pixels + at.viewportDimension) {
+        _scroll.jumpTo((top - at.viewportDimension / 2)
+            .clamp(0.0, at.maxScrollExtent));
+      }
+    });
   }
 
   /// The line of a folder that was added to the project.
@@ -94,7 +168,8 @@ class _FileTreeState extends State<FileTree> {
     final ws = state.workspace!;
     if (_root != ws.root || _revision != state.revision) _read();
     final scheme = Theme.of(context).colorScheme;
-    return Column(
+    // Beside the lines, and on the name above them, it is the open folder.
+    return _menu(ws.root, Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
@@ -129,20 +204,26 @@ class _FileTreeState extends State<FileTree> {
                       'something in it.'))
               : ListView.builder(
                   itemCount: _rows.length,
-                  itemExtent: 26,
+                  controller: _scroll,
+                  itemExtent: _lineHeight,
                   itemBuilder: (context, i) {
                     final (e, depth) = _rows[i];
-                    if (depth < 0) return _added(context, ws, e.path);
+                    if (depth < 0) {
+                      return _menu(e.path, _added(context, ws, e.path));
+                    }
                     final isDir = e is Directory;
                     final name = p.basename(e.path);
                     final path = ws.relative(e.path);
-                    final selected = state.file?.path == path;
-                    return Material(
+                    final selected = _made == null
+                        ? state.file?.path == path
+                        : _made == e.path;
+                    return _menu(e.path, Material(
                       color: selected
                           ? scheme.secondaryContainer
                           : Colors.transparent,
                       child: InkWell(
                         onTap: () {
+                          setState(() => _made = null);
                           if (!isDir) return widget.onOpen(path);
                           setState(() {
                             if (!_open.remove(e.path)) _open.add(e.path);
@@ -172,11 +253,11 @@ class _FileTreeState extends State<FileTree> {
                           ]),
                         ),
                       ),
-                    );
+                    ), folder: isDir ? null : p.dirname(e.path));
                   },
                 ),
         ),
       ],
-    );
+    ));
   }
 }

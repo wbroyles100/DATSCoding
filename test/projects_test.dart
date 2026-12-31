@@ -161,6 +161,40 @@ void main() {
     });
   });
 
+  test('a new folder needs a good name, and stays inside', () async {
+    ws.add(api, home: home);
+    final made = ws.newFolder(api, 'grün & 100%, (x)');
+    expect(made, p.join(api, 'grün & 100%, (x)'));
+    expect(Directory(made).existsSync(), isTrue);
+    expect(Directory(ws.newFolder(ws.root, '.config')).existsSync(), isTrue);
+    File(p.join(ws.root, 'File')).writeAsStringSync('keep');
+    final r = await Process.run('cmd', [
+      '/c', 'mklink', '/J', p.join(ws.root, 'out'), p.join(tmp.path, 'secret'),
+    ]);
+    expect(r.exitCode, 0);
+    final before = Directory(ws.root).listSync().length;
+    for (final bad in [
+      '', ' ', '.', '..', 'a.', 'a ', 'a/b', r'a\b', r'..\x', 'a:b', 'C:', 'a*',
+      'a?', '"a"', '<a>', 'a|b', 'a\tb', 'a\nb', 'CON', 'nul', 'Com1', 'lpt9',
+      'COM\u00b9', 'aux.txt', 'con .x', '.git', '.GIT', 'x' * 256, 'file',
+      'FILE', '.CONFIG', 'out',
+    ]) {
+      expect(() => ws.newFolder(ws.root, bad), refused, reason: '"$bad"');
+    }
+    expect(Directory(ws.root).listSync(), hasLength(before));
+    expect(File(p.join(ws.root, 'File')).readAsStringSync(), 'keep');
+    for (final parent in [
+      p.join(ws.root, 'out'), p.join(tmp.path, 'secret'), tmp.path,
+      p.join(ws.root, 'none'), p.join(ws.root, 'File'),
+    ]) {
+      expect(() => ws.newFolder(parent, 'x'), refused, reason: parent);
+    }
+    expect(Directory(p.join(tmp.path, 'secret')).listSync(), isEmpty);
+    for (final good in ['console', 'com', 'COM10', 'build', ' a', 'x' * 100]) {
+      expect(Directory(ws.newFolder(ws.root, good)).existsSync(), isTrue);
+    }
+  });
+
   group('local chat', () {
     late FakeServer server;
     late Settings settings;
