@@ -265,20 +265,25 @@ class Workspace {
       r' *(\..*)?$',
       caseSensitive: false);
 
+  /// Says why something cannot have this name, or returns null.
+  static String? nameProblem(String name) {
+    if (name.trim().isEmpty) return 'Enter a name.';
+    if (_badName.hasMatch(name)) {
+      return r'A name cannot have any of these: \ / : * ? " < > |';
+    }
+    if (name.endsWith('.') || name.endsWith(' ')) {
+      return 'A name cannot end with a dot or a space.';
+    }
+    if (_device.hasMatch(name)) {
+      return 'Windows keeps the name "$name" for itself.';
+    }
+    return name.length > 255 ? 'This name is too long.' : null;
+  }
+
   /// Makes one folder called [name] in the folder [parent], and returns its
   /// full path. Never touches what is there.
   String newFolder(String parent, String name) {
-    if (name.trim().isEmpty) throw ToolError('Enter a name.');
-    if (_badName.hasMatch(name)) {
-      throw ToolError(r'A name cannot have any of these: \ / : * ? " < > |');
-    }
-    if (name.endsWith('.') || name.endsWith(' ')) {
-      throw ToolError('A name cannot end with a dot or a space.');
-    }
-    if (_device.hasMatch(name)) {
-      throw ToolError('Windows keeps the name "$name" for itself.');
-    }
-    if (name.length > 255) throw ToolError('This name is too long.');
+    if (nameProblem(name) case final problem?) throw ToolError(problem);
     if (name.toLowerCase() == '.git') {
       throw ToolError('A folder called .git cannot be made here.');
     }
@@ -333,7 +338,10 @@ class Workspace {
       final e = pending.removeLast();
       if (e is Directory) {
         pending.addAll(children(e.path)
-            .where((c) => c is! Directory || !isSkipped(p.basename(c.path)))
+            // Old chats would fill the answer, unless one is asked for.
+            .where((c) => c is Directory
+                ? !isSkipped(p.basename(c.path))
+                : !c.path.toLowerCase().endsWith('.chat'))
             .toList()
             .reversed);
         continue;

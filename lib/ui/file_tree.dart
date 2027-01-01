@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
 import '../app_state.dart';
+import '../core/chat_file.dart';
 import '../core/workspace.dart';
 import 'common.dart';
 import 'new_folder_dialog.dart';
@@ -12,11 +13,15 @@ import 'new_folder_dialog.dart';
 class FileTree extends StatefulWidget {
   const FileTree(this.state,
       {required this.onOpen,
+      required this.onOpenText,
       required this.onAddFolder,
       required this.onRemoveFolder,
       super.key});
   final AppState state;
   final void Function(String path) onOpen;
+
+  /// Opens a saved chat in the editor.
+  final void Function(String path) onOpenText;
   final VoidCallback onAddFolder;
   final void Function(String name) onRemoveFolder;
 
@@ -84,6 +89,7 @@ class _FileTreeState extends State<FileTree> {
 
   Future<void> _showMenu(
       BuildContext line, String full, String folder, Offset? at) async {
+    final text = isChatPath(full) && FileSystemEntity.isFileSync(full);
     final screen =
         Navigator.of(line).overlay!.context.findRenderObject()! as RenderBox;
     final box = line.findRenderObject()! as RenderBox;
@@ -93,13 +99,18 @@ class _FileTreeState extends State<FileTree> {
       context: line,
       position:
           RelativeRect.fromRect(spot & Size.zero, Offset.zero & screen.size),
-      items: const [
-        PopupMenuItem(value: 'new', height: 36, child: Text('New subfolder…')),
-        PopupMenuItem(
+      items: [
+        const PopupMenuItem(value: 'new', height: 36, child: Text('New subfolder…')),
+        const PopupMenuItem(
             value: 'explorer', height: 36, child: Text('Open in File Explorer')),
+        if (text)
+          const PopupMenuItem(value: 'text', height: 36, child: Text('Open as text')),
       ],
     );
     if (go == 'new' && mounted) return _newFolder(folder);
+    if (go == 'text' && mounted) {
+      return widget.onOpenText(widget.state.workspace!.relative(full));
+    }
     if (go != 'explorer') return;
     final problem = await widget.state.showInExplorer(full);
     if (mounted) showMessage(context, problem);

@@ -3,6 +3,37 @@
 What changed in each version of DATS Coding, newest first. The form follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.2] - 2027-01-01
+
+### Added
+
+- While a chat works, a line above the message box says what it is doing and for how
+  long, such as "Thinking" or "Writing lib/main.dart, 210 lines". When nothing comes
+  for 30 seconds, it says so, and whether the other side is still there.
+- A check mark on the tab of a chat that finished while another one was in front.
+
+### Changed
+
+- When your sign-in to Claude has ended, the chat says so and shows the command to
+  sign in again.
+
+### Fixed
+
+- A local chat no longer waits for ever when LM Studio is gone without a word, such
+  as on another PC that was turned off.
+
+## [1.2.1] - 2026-12-31
+
+### Added
+
+- **Save chat**, at the right end of the chat tabs, saves the chat as a `.chat`
+  file in the project folder. A click on such a file opens it in a new tab, to
+  carry on there. Git leaves these files out.
+
+### Changed
+
+- The search of local models skips `.chat` files, unless it is for one of them.
+
 ## [1.2.0] - 2026-12-31
 
 ### Added

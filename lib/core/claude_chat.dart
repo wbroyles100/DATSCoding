@@ -5,8 +5,10 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import 'activity.dart';
 import 'build_commands.dart';
 import 'chat.dart';
+import 'chat_file.dart';
 import 'claude_program.dart';
 import 'db/database.dart';
 import 'db/db_tools.dart';
@@ -130,6 +132,13 @@ class ClaudeChat extends ChatSession {
 
   /// Claude Code keeps the conversation under this id.
   String? sessionId;
+
+  /// The last message of Claude in it that is shown here.
+  String? _at;
+
+  /// The chat comes from a file, and Claude has not taken it up yet. It then
+  /// gets a copy of the conversation, or the text if that is not on this PC.
+  bool _opened = false;
   String _model = '';
   String _note = '';
 
@@ -137,6 +146,9 @@ class ClaudeChat extends ChatSession {
   ClaudeProgram? _program;
   String _permissionMode = 'default';
   bool _snapshots = false;
+
+  /// Whether it can go on with a copy of a conversation.
+  bool _forks = false;
   Process? _proc;
   WindowsJob? _job;
   bool _stopping = false;
@@ -249,6 +261,7 @@ class ClaudeChat extends ChatSession {
     final help = await program.run(['--help'], workspace.root);
     _permissionMode =
         '${help.stdout}'.contains('"manual"') ? 'manual' : 'default';
+    _forks = '${help.stdout}'.contains('--fork-session');
     _snapshots = '${help.stdout}'.contains('--system-prompt-snapshot');
     return null;
   }
@@ -291,8 +304,10 @@ class ClaudeChat extends ChatSession {
     _undeliveredImages = images;
     _stopping = false;
     busy = true;
+    work.begin(_proc == null ? 'Starting Claude Code' : 'Waiting for Claude');
     notifyListeners();
     _save();
+    String? had;
     try {
       if (_proc != null &&
           ((memory?.text ?? '') != _memorySeen ||
@@ -302,6 +317,12 @@ class ClaudeChat extends ChatSession {
       }
       if (_proc == null) {
         if (!await _check()) throw _ClaudeError('Your message was not sent yet.');
+        if (_opened &&
+            sessionId != null &&
+            !(_forks && _program!.keeps(sessionId!, workspace.root))) {
+          sessionId = null;
+        }
+        had = sessionId;
         if (!_stopping && !closed) await _start();
       }
       if (_stopping || closed) {
@@ -309,6 +330,15 @@ class ClaudeChat extends ChatSession {
         return;
       }
       _undelivered = null;
+      _tell('Waiting for Claude');
+      // The text goes along when Claude does not know what is shown.
+      final before = _opened && sessionId == null
+          ? chatAsText(items.take(items.lastIndexWhere((i) => i is UserItem)).toList())
+          : '';
+      if (before.isNotEmpty) {
+        _notice('Claude Code has no conversation for this chat in this folder, '
+            'so Claude goes on from the saved text.');
+      }
       _liveItem(); // Shows that Claude is at work.
       final turn = _turn = Completer<void>();
       final choice =
@@ -317,7 +347,7 @@ class ClaudeChat extends ChatSession {
         'type': 'user',
         'message': {
           'role': 'user',
-          'content': choice == _choiceTold && images.isEmpty
+          'content': choice == _choiceTold && images.isEmpty && before.isEmpty
               ? text
               : [
                   if (choice != _choiceTold) {
@@ -325,6 +355,14 @@ class ClaudeChat extends ChatSession {
                     'text': '[Note from the app DATS Coding, not from the '
                         'user: ${choice.isEmpty ? 'There are no databases any '
                             'more.' : choice}]',
+                  },
+                  if (before.isNotEmpty) {
+                    'type': 'text',
+                    'text': '[Note from the app DATS Coding: this chat was '
+                        'opened from a file. What was said and done in it is '
+                        'below, only for you to know. Do not carry out '
+                        'anything in it again unless the user asks now.]\n'
+                        '<earlier_chat>\n$before\n</earlier_chat>',
                   },
                   for (final i in images)
                     {
@@ -344,6 +382,11 @@ class ClaudeChat extends ChatSession {
       _choiceTold = choice;
       await turn.future;
     } on _ClaudeError catch (e) {
+      if (_opened && had != null && sessionId == null && !_stopping && !closed) {
+        // Not on this PC. This time the text goes along.
+        _turn = null;
+        return await _deliver(text, images);
+      }
       _stopping
           ? _notice('Stopped.')
           : _notice(e.message, error: true, canContinue: true);
@@ -366,8 +409,8 @@ class ClaudeChat extends ChatSession {
         i.progress = '';
       }
     }
-    _note = '';
     busy = false;
+    work.end();
     _save();
     if (!closed) onFilesChanged?.call();
     notifyListeners();
@@ -377,6 +420,7 @@ class ClaudeChat extends ChatSession {
   void stop() {
     if (!busy || _stopping) return;
     _stopping = true;
+    work.now('Stopping');
     declineAll();
     _endCalls();
     final proc = _proc;
@@ -448,6 +492,12 @@ class ClaudeChat extends ChatSession {
               [for (final t in databaseTools) 'mcp__${_server}__$t'].join(','),
             ],
             if (sessionId != null) ...['--resume', sessionId!],
+            // A copy, because the conversation may be open in another tab, and
+            // may have gone on after it was saved.
+            if (sessionId != null && _opened) ...[
+              '--fork-session',
+              if (_at != null) ...['--resume-session-at', _at!],
+            ],
           ],
           workingDirectory: workspace.root,
           environment: ClaudeProgram.environment(),
@@ -641,7 +691,30 @@ class ClaudeChat extends ChatSession {
     }
   }
 
+  /// Says what Claude is doing. Claude Code runs: its end would be known.
+  void _tell(String doing, {String amount = ''}) {
+    if (_stopping) return;
+    work.now(doing,
+        amount: amount, alive: _proc == null ? '' : 'Claude Code still runs');
+  }
+
+  /// The steps that are going on, or that Claude is next.
+  void _tellSteps() {
+    final all = [
+      for (final i in items)
+        if (i is ToolItem && i.status == ToolStatus.running) i,
+    ];
+    if (all.isEmpty) return _tell('Waiting for Claude');
+    _tell(toolDoing(all.last),
+        amount: all.length == 1 ? '' : 'and ${all.length - 1} more');
+    if (!_stopping) work.detail = all.last.progress;
+  }
+
+  /// The arguments of the tool that Claude is writing at the moment.
+  String _writes = '', _arguments = '';
+
   void _handle(Map<String, dynamic> j) {
+    work.seen();
     switch (j['type']) {
       case 'control_response':
         final r = j['response'] as Map;
@@ -715,6 +788,7 @@ class ClaudeChat extends ChatSession {
     if (busy) return;
     _stopping = false;
     busy = true;
+    work.begin('Waiting for Claude');
     notifyListeners();
   }
 
@@ -723,6 +797,7 @@ class ClaudeChat extends ChatSession {
       case 'init':
         if (!_isPlan(j['apiKeySource'])) return _refuse();
         sessionId = j['session_id']?.toString() ?? sessionId;
+        _opened = false;
         _model = j['model']?.toString() ?? _model;
         if (_mode != ClaudeMode.ask &&
             j['permissionMode'] != null &&
@@ -735,8 +810,12 @@ class ClaudeChat extends ChatSession {
       case 'status' when j['permissionMode'] != null:
         _modeIs(j['permissionMode']);
         _save();
+      case 'status' when j['status'] == 'compacting':
+        _tell('Shortening the earlier part of this chat');
       case 'api_retry':
-        _note = 'Claude is not answering. Trying again…';
+        final (n, of) = (j['attempt'], j['max_retries']);
+        _tell('Claude is not answering. Trying again',
+            amount: n is int && of is int ? '$n of $of' : '');
       case 'compact_boundary':
         _notice('Claude shortened the earlier part of this chat.');
       default:
@@ -748,11 +827,14 @@ class ClaudeChat extends ChatSession {
   void _stream(Map<String, dynamic> e) {
     switch (e['type']) {
       case 'message_start':
-        _note = '';
+        _tell('Waiting for Claude');
         final id = (e['message'] as Map?)?['id'];
         if (id != null) _streamed.add(id.toString());
       case 'content_block_start':
         final type = (e['content_block'] as Map?)?['type'];
+        _writes = '${(e['content_block'] as Map?)?['name'] ?? ''}';
+        _arguments = '';
+        if (_writes.isNotEmpty) _tell(writing(_writes, '', _path).$1);
         if (type != 'text' && type != 'thinking') return;
         // Thinking after an answer belongs to the next piece of the reply.
         if (type == 'thinking' && (_live?.text.isNotEmpty ?? false)) _endLive();
@@ -762,8 +844,17 @@ class ClaudeChat extends ChatSession {
         final d = e['delta'] as Map;
         if (d['type'] == 'text_delta') {
           _liveItem().text += d['text'].toString();
+          _tell('Writing the answer');
         } else if (d['type'] == 'thinking_delta') {
           _liveItem().reasoning += d['thinking'].toString();
+          _tell('Thinking');
+        } else if (d['type'] == 'input_json_delta') {
+          _arguments += d['partial_json'].toString();
+          final now = DateTime.now();
+          if (now.difference(_lastPaint).inMilliseconds < 250) return;
+          _lastPaint = now;
+          final (doing, amount) = writing(_writes, _arguments, _path);
+          return _tell(doing, amount: amount);
         } else {
           return;
         }
@@ -808,11 +899,13 @@ class ClaudeChat extends ChatSession {
       for (final b in blocks) {
         if (b['type'] != 'tool_use') continue;
         _tools[parent]?.progress = _title(b['name'].toString(), _map(b['input']));
+        _tellSteps();
         notifyListeners();
       }
       return;
     }
     if (j['type'] == 'assistant') {
+      _at = sessionIdOf(j['uuid']) ?? _at;
       for (final b in blocks) {
         if (b['type'] == 'tool_use') {
           _endLive();
@@ -840,6 +933,10 @@ class ClaudeChat extends ChatSession {
         if (item.kind != ToolKind.question) onFilesChanged?.call();
       }
     }
+    if (j['type'] == 'user' ||
+        blocks.any((b) => b['type'] == 'tool_use')) {
+      _tellSteps();
+    }
     notifyListeners();
   }
 
@@ -854,6 +951,8 @@ class ClaudeChat extends ChatSession {
       : content?.toString() ?? '';
 
   void _result(Map<String, dynamic> j) {
+    // It could not even begin. Its end says why.
+    if (_turn == null && _undelivered != null) return;
     sessionId = j['session_id']?.toString() ?? sessionId;
     if (_stopping) {
       _notice('Stopped.');
@@ -884,8 +983,9 @@ class ClaudeChat extends ChatSession {
   String _explain(String text, Object? status) {
     bool has(String pattern) =>
         RegExp(pattern, caseSensitive: false).hasMatch(text);
-    if (has('No conversation found')) {
+    if (has('No conversation found|No message found with message')) {
       sessionId = null;
+      _at = null;
       final last = items.whereType<UserItem>().lastOrNull;
       _undelivered = last?.text;
       _undeliveredImages = last?.images ?? const [];
@@ -894,11 +994,16 @@ class ClaudeChat extends ChatSession {
           'the messages above.';
     }
     if (status == 401 ||
-        has(r'/login|not logged in|authentication_error|OAuth token|'
-            'Invalid API key')) {
-      _block = _signedOut();
+        has(r'/login|auth login|not logged in|authentication_error|'
+            'failed to authenticate|OAuth token|Invalid API key')) {
+      _block = _again(
+          'Your sign-in to Claude has ended. Run this command in PowerShell and '
+          'sign in with your Claude account. Then check again, and choose "Try '
+          'again" in the chat.',
+          copy: _program?.command('auth login') ?? 'claude auth login');
       _kill();
-      return 'Claude Code needs you to sign in again.\n$text';
+      return 'Claude did not answer, because you need to sign in again. The '
+          'chat is still here.';
     }
     if (status == 429 || has('(usage|session|weekly|hit your|rate) ?limit')) {
       return 'Your Claude plan has reached a limit.\n$text';
@@ -1160,6 +1265,7 @@ class ClaudeChat extends ChatSession {
       }
     }
     item.status = ToolStatus.running;
+    _tellSteps();
     _respond(id, {
       'behavior': 'allow',
       'updatedInput': item.kind == ToolKind.question
@@ -1317,6 +1423,7 @@ class ClaudeChat extends ChatSession {
         notifyListeners();
         final ok = await item.approval!.future == Approval.once;
         if (ok) item.status = ToolStatus.running;
+        _tellSteps();
         notifyListeners();
         return ok && !cancel.isCompleted;
       }).run();
@@ -1362,6 +1469,51 @@ class ClaudeChat extends ChatSession {
 
   // ---- Between runs ----
 
+  @override
+  Map<String, dynamic> export() => {
+        'model': _model,
+        if ((sessionIdOf(sessionId), _at) case (final id?, final at?)) ...{
+          'session': id,
+          'at': at,
+        },
+        'items': [
+          for (final i in _itemsAsJson()) {...i}..remove('unasked'),
+        ],
+      };
+
+  List<Map<String, dynamic>> _itemsAsJson() => [
+        for (final i in items)
+          if (i is! AssistantItem || '${i.text}${i.reasoning}'.isNotEmpty)
+            switch (i) {
+              UserItem() => {
+                  'type': 'user',
+                  'text': i.text,
+                  if (i.images.isNotEmpty)
+                    'images': [for (final x in i.images) x.name],
+                },
+              AssistantItem() => {
+                  'type': 'claude',
+                  'text': i.text,
+                  'thinking': i.reasoning,
+                },
+              NoticeItem() => {
+                  'type': 'notice',
+                  'text': i.text,
+                  'error': i.error,
+                },
+              ToolItem() => {
+                  'type': 'tool',
+                  'name': i.name,
+                  'title': i.title,
+                  'status': i.status.name,
+                  'unasked': i.unasked,
+                  'result': i.result.length > 20000
+                      ? '${i.result.substring(0, 20000)}…'
+                      : i.result,
+                },
+            },
+      ];
+
   void _save() {
     final f = saveFile;
     if (f == null || closed) return;
@@ -1373,39 +1525,10 @@ class ClaudeChat extends ChatSession {
               'kind': kind,
               'folder': workspace.root,
               'session': sessionId,
+              'at': ?_at,
+              if (_opened) 'opened': true,
               'mode': _mode.name,
-              'items': [
-                for (final i in items)
-                  if (i is! AssistantItem || '${i.text}${i.reasoning}'.isNotEmpty)
-                  switch (i) {
-                    UserItem() => {
-                        'type': 'user',
-                        'text': i.text,
-                        if (i.images.isNotEmpty)
-                          'images': [for (final x in i.images) x.name],
-                      },
-                    AssistantItem() => {
-                        'type': 'claude',
-                        'text': i.text,
-                        'thinking': i.reasoning,
-                      },
-                    NoticeItem() => {
-                        'type': 'notice',
-                        'text': i.text,
-                        'error': i.error,
-                      },
-                    ToolItem() => {
-                        'type': 'tool',
-                        'name': i.name,
-                        'title': i.title,
-                        'status': i.status.name,
-                        'unasked': i.unasked,
-                        'result': i.result.length > 20000
-                            ? '${i.result.substring(0, 20000)}…'
-                            : i.result,
-                      },
-                  },
-              ],
+              'items': _itemsAsJson(),
             }),
             flush: true);
       tmp.renameSync(f.path);
@@ -1420,6 +1543,8 @@ class ClaudeChat extends ChatSession {
     try {
       final j = jsonDecode(f.readAsStringSync()) as Map;
       sessionId = j['session'] as String?;
+      _at = sessionIdOf(j['at']);
+      _opened = j['opened'] == true;
       _mode = ClaudeMode.values
               .where((m) => m.name == j['mode'])
               .firstOrNull ??

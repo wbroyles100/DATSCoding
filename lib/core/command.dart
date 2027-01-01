@@ -61,6 +61,7 @@ Future<String> runCommand(
   String folder, {
   Duration timeout = const Duration(minutes: 5),
   required Future<void> cancel,
+  void Function(String text)? onOutput,
 }) async {
   final Process proc;
   try {
@@ -73,9 +74,14 @@ Future<String> runCommand(
 
   final out = _Tail();
   const decoder = Utf8Decoder(allowMalformed: true);
+  void add(String s) {
+    out.add(s);
+    onOutput?.call(s);
+  }
+
   final reading = Future.wait([
-    proc.stdout.transform(decoder).forEach(out.add),
-    proc.stderr.transform(decoder).forEach(out.add),
+    proc.stdout.transform(decoder).forEach(add),
+    proc.stderr.transform(decoder).forEach(add),
   ]);
 
   String? stopped;

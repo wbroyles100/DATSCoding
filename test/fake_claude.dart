@@ -25,7 +25,7 @@ Future<void> main(List<String> args) async {
     exit(config['auth'] == 'none' ? 1 : 0);
   }
   if (args.first == '--help') {
-    stdout.write('--permission-mode (choices: "auto", "manual") --system-prompt-snapshot');
+    stdout.write('--permission-mode (choices: "auto", "manual") --fork-session --system-prompt-snapshot');
     return;
   }
   _note({'args': args, 'env': [...Platform.environment.keys]});
@@ -35,7 +35,18 @@ Future<void> main(List<String> args) async {
     exit(3);
   }
   final resumed = args.contains('--resume');
+  final session = args.contains('--fork-session')
+      ? '22222222-2222-4222-8222-222222222222'
+      : config['session'] ?? 's1';
   if (resumed && config['resume'] == 'gone') {
+    _out({
+      'type': 'result',
+      'subtype': 'error_during_execution',
+      'is_error': true,
+      'errors': ['No conversation found with session ID: s1'],
+      'session_id': 'not-this-one',
+    });
+    await stdout.flush();
     stderr.write('No conversation found with session ID: s1');
     await stderr.flush();
     exit(1);
@@ -65,6 +76,7 @@ Future<void> main(List<String> args) async {
     _out({
       'type': 'assistant',
       'parent_tool_use_id': null,
+      'uuid': 'aaaaaaaa-0000-4000-8000-${'$n'.padLeft(12, '0')}',
       'message': {'id': id, 'content': [{'type': 'text', 'text': s}]},
     });
     event({'type': 'message_stop'});
@@ -155,7 +167,7 @@ Future<void> main(List<String> args) async {
         'is_error': error != null,
         'api_error_status': status,
         'result': error ?? 'ok',
-        'session_id': 's1',
+        'session_id': session,
       });
 
   Future<void> turn(String prompt) async {
@@ -163,7 +175,7 @@ Future<void> main(List<String> args) async {
     _out({
       'type': 'system',
       'subtype': 'init',
-      'session_id': 's1',
+      'session_id': session,
       'model': 'fake',
       'apiKeySource': config['key'] ?? 'none',
       'permissionMode': mode,
@@ -237,6 +249,46 @@ Future<void> main(List<String> args) async {
         final said = result['content'][0]['text'] as String;
         used(id, said, error: result['isError'] == true);
         text('Got: $said');
+        done();
+      case 'phases':
+        // Like the real one, with time to look in between.
+        Future<void> wait() =>
+            Future<void>.delayed(const Duration(milliseconds: 300));
+        void stream(Map e) => _out({
+              'type': 'stream_event', 'event': e, 'parent_tool_use_id': null, //
+            });
+        void piece(Map d) => stream({'type': 'content_block_delta', 'delta': d});
+        _out({'type': 'system', 'subtype': 'status', 'status': 'compacting'});
+        await wait();
+        _out({
+          'type': 'system', 'subtype': 'api_retry', //
+          'attempt': 2, 'max_retries': 10,
+        });
+        await wait();
+        stream({'type': 'message_start', 'message': {'id': 'p1'}});
+        await wait();
+        stream({'type': 'content_block_start', 'content_block': {'type': 'thinking'}});
+        piece({'type': 'thinking_delta', 'thinking': 'hm'});
+        await wait();
+        stream({
+          'type': 'content_block_start',
+          'content_block': {'type': 'tool_use', 'id': 'p', 'name': 'Write'},
+        });
+        await wait();
+        final file = jsonEncode('${Directory.current.path}\\lib\\a.dart');
+        piece({
+          'type': 'input_json_delta',
+          'partial_json': '{"file_path":$file,"content":"a\\nb\\nc',
+        });
+        await wait();
+        use('h', 'Task', {'description': 'look around'});
+        await wait();
+        use('h1', 'Read', {'file_path': 'x.txt'}, parent: 'h');
+        await wait();
+        used('h', 'found it');
+        await wait();
+        text('Hello');
+        await wait();
         done();
       case 'withdraw':
         use('w', 'Bash', {'command': 'x'});

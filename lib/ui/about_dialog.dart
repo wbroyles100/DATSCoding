@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../core/version.dart';
 import 'common.dart';
 
 /// The name in the credits here. LICENSE, README.md, Runner.rc, and launcher.rc
@@ -29,13 +30,6 @@ void registerNotices() => LicenseRegistry.addLicense(() async* {
             [part.substring(0, end)], part.substring(end).trim());
       }
     });
-
-/// pubspec.yaml is the only place that has the version.
-Future<String> appVersion() async =>
-    RegExp(r'^version:\s*([^\s+]+)', multiLine: true)
-        .firstMatch(await rootBundle.loadString('pubspec.yaml'))
-        ?.group(1) ??
-    '';
 
 class AboutAppDialog extends StatefulWidget {
   const AboutAppDialog({this.open = launchUrl, super.key});

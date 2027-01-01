@@ -195,6 +195,36 @@ void main() {
       expect(state.chats.single.kind, 'claude');
     });
 
+    testWidgets('a chat that finished in the background has a mark', (t) async {
+      final c = await show(t);
+      final done = find.byIcon(Icons.check_circle_outline);
+      void work(bool on) {
+        c.busy = on;
+        c.changed();
+      }
+
+      state.noteWhenDone(c);
+      // Not for the one in front.
+      work(true);
+      await t.pump();
+      work(false);
+      await t.pump();
+      expect(inTabs(done), findsNothing);
+      final front = state.chat!;
+      state.newChat('local');
+      await t.pump();
+      work(true);
+      await t.pump();
+      expect(inTabs(done), findsNothing);
+      work(false);
+      await t.pump();
+      expect(state.chat, isNot(same(front)));
+      expect(inTabs(done), findsOneWidget);
+      state.selectChat(front);
+      await t.pumpAndSettle();
+      expect(inTabs(done), findsNothing);
+    });
+
     testWidgets('marks show work and questions; closing stops it', (t) async {
       final c = await show(t);
       expect(inTabs(find.byIcon(Icons.more_horiz)), findsNothing);

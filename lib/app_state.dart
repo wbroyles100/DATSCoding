@@ -5,15 +5,22 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
 import 'core/agent.dart';
+import 'core/chat_file.dart';
 import 'core/claude_chat.dart';
 import 'core/claude_program.dart';
 import 'core/db/database.dart';
 import 'core/explorer.dart';
+import 'core/git_ignore.dart';
 import 'core/images.dart';
 import 'core/lm_client.dart';
 import 'core/memory.dart';
 import 'core/settings.dart';
+import 'core/version.dart';
 import 'core/workspace.dart';
+
+/// The file in the project that a chat was saved in or opened from: its path,
+/// and what it was like then.
+typedef ChatLink = ({String path, String mark});
 
 enum Link { checking, online, offline }
 
@@ -109,6 +116,11 @@ class AppState extends ChangeNotifier {
   final List<ChatSession> chats = [];
   ChatSession? chat;
   final Map<ChatSession, String> _chatFiles = {};
+  final Map<ChatSession, ChatLink> _links = {};
+
+  /// Chats that finished in the background and were not looked at since.
+  final Set<ChatSession> _unseen = {};
+  bool finished(ChatSession c) => c != chat && _unseen.contains(c);
 
   /// The open files, in tab order, and the active one.
   final List<OpenFile> files = [];
@@ -227,6 +239,17 @@ class AppState extends ChangeNotifier {
 
   File? get _tabsFile => _chatFile('${_key(workspace!.root)}.tabs');
 
+  /// Notices when [c] finishes while another tab is in front.
+  @visibleForTesting
+  void noteWhenDone(ChatSession c) {
+    var busy = c.busy;
+    c.addListener(() {
+      if (busy && !c.busy && c != chat) _unseen.add(c);
+      if (c.busy) _unseen.remove(c);
+      busy = c.busy;
+    });
+  }
+
   ChatSession _addChat(String kind, String file) {
     final ws = workspace!;
     final ChatSession c = kind == 'claude'
@@ -246,6 +269,7 @@ class AppState extends ChangeNotifier {
             memory: memory,
             databases: databases);
     c.onFilesChanged = filesChanged;
+    noteWhenDone(c);
     _chatFiles[c] = file;
     chats.add(c);
     return c;
@@ -263,6 +287,8 @@ class AppState extends ChangeNotifier {
   void _restoreChats() {
     chats.clear();
     _chatFiles.clear();
+    _links.clear();
+    _unseen.clear();
     chat = null;
     _away = const [];
     final key = _key(workspace!.root);
@@ -286,7 +312,11 @@ class AppState extends ChangeNotifier {
         final own = RegExp('^${RegExp.escape(key)}(-\\d+)?\\.json\$');
         for (final t in j['tabs'] as List) {
           final file = t['file'] as String;
-          if (own.hasMatch(file)) _addChat(t['kind'] as String, file);
+          if (!own.hasMatch(file)) continue;
+          final c = _addChat(t['kind'] as String, file);
+          if ((t['path'], t['mark']) case (final String path, final String mark)) {
+            _links[c] = (path: path, mark: mark);
+          }
         }
         active = j['active'] as int;
       } else {
@@ -341,7 +371,13 @@ class AppState extends ChangeNotifier {
               'database': databases?.choice,
               'added': [...workspace!.added.values, ..._away],
               'tabs': [
-                for (final c in chats) {'kind': c.kind, 'file': _chatFiles[c]},
+                for (final c in chats)
+                  {
+                    'kind': c.kind,
+                    'file': _chatFiles[c],
+                    'path': ?_links[c]?.path,
+                    'mark': ?_links[c]?.mark,
+                  },
               ],
             }),
             flush: true);
@@ -362,8 +398,123 @@ class AppState extends ChangeNotifier {
   void selectChat(ChatSession c) {
     if (!chats.contains(c)) return;
     chat = c;
+    _unseen.remove(c);
     _saveTabs();
     notifyListeners();
+  }
+
+  // ---- Chats as files of the project ----
+
+  /// What a file is like now, to see later whether something changed it.
+  String? _mark(String path) {
+    try {
+      final s = File(workspace!.resolve(path)).statSync();
+      return s.type == FileSystemEntityType.notFound
+          ? null
+          : '${s.modified.microsecondsSinceEpoch}-${s.size}';
+    } on ToolError {
+      return null;
+    }
+  }
+
+  /// Where [c] is saved, and whether that file is still as it was then. Null
+  /// when it has no file, or that is gone.
+  ({String path, bool same})? savedAs(ChatSession c) {
+    final link = _links[c];
+    final mark = link == null ? null : _mark(link.path);
+    return mark == null ? null : (path: link!.path, same: mark == link.mark);
+  }
+
+  /// A free name in the project folder.
+  String chatNameFor(ChatSession c) {
+    final name = chatFileName(c.title);
+    final base = name.substring(0, name.length - chatExtension.length);
+    var free = name;
+    for (var i = 2; exists(free); i++) {
+      free = '$base $i$chatExtension';
+    }
+    return free;
+  }
+
+  bool exists(String path) {
+    try {
+      return FileSystemEntity.typeSync(workspace!.resolve(path),
+              followLinks: false) !=
+          FileSystemEntityType.notFound;
+    } on ToolError {
+      return true;
+    }
+  }
+
+  /// Saves [c] at [path] in the project, in place of what is there. Returns
+  /// what to tell the user, and throws a [ToolError] when it did not work.
+  Future<String> saveChat(ChatSession c, String path) async {
+    final ws = workspace!;
+    final full = ws.resolve(path, forWrite: true);
+    final bytes = await chatFileBytes(c, app: await appVersion());
+    // Written beside it and renamed, so that a failure leaves the old one whole.
+    final tmp = File('$full.${DateTime.now().microsecondsSinceEpoch}.tmp$chatExtension');
+    try {
+      tmp.writeAsBytesSync(bytes, flush: true);
+      tmp.renameSync(full);
+    } on FileSystemException catch (e) {
+      try {
+        tmp.deleteSync();
+      } on FileSystemException {
+        // It was not made.
+      }
+      throw ToolError('The chat could not be saved: '
+          '${e.osError?.message ?? e.message}');
+    }
+    final note = await keepOutOfGit(ws, full);
+    if (identical(ws, workspace)) {
+      final mark = _mark(path);
+      if (mark != null && chats.contains(c)) {
+        // Another tab may have had this file before.
+        _links
+          ..removeWhere((_, l) => l.path.toLowerCase() == path.toLowerCase())
+          ..[c] = (path: path, mark: mark);
+        _saveTabs();
+      }
+      filesChanged();
+    }
+    return ['Saved as $path.', ?note].join(' ');
+  }
+
+  final Set<String> _opening = {};
+
+  /// Opens a saved chat in a new tab, or goes to its tab. Throws a [ToolError]
+  /// that says why it cannot.
+  Future<void> openChat(String path) async {
+    final ws = workspace!;
+    final mark = _mark(path);
+    if (mark == null) throw ToolError('The file is not there any more.');
+    for (final MapEntry(key: c, value: l) in _links.entries) {
+      if (l.path.toLowerCase() == path.toLowerCase() && l.mark == mark) {
+        return selectChat(c);
+      }
+    }
+    if (dataDir == null) throw ToolError('The app has no place to keep chats.');
+    if (!_opening.add(path)) return;
+    try {
+      final opened = await openChatFile(ws.resolve(path));
+      if (!identical(ws, workspace)) return;
+      final name = _newName();
+      final own = _chatFile(name)!;
+      own.parent.createSync(recursive: true);
+      saveImages(own, opened.images);
+      own.writeAsStringSync(jsonEncode({'folder': ws.root, ...opened.saved}),
+          flush: true);
+      final c = chat = _addChat(opened.kind, name);
+      _links[c] = (path: path, mark: mark);
+      _saveTabs();
+      notifyListeners();
+    } on FileSystemException catch (e) {
+      throw ToolError('The chat could not be opened: '
+          '${e.osError?.message ?? e.message}');
+    } finally {
+      _opening.remove(path);
+    }
   }
 
   /// Stops a chat and removes it, with its saved messages.
@@ -373,6 +524,8 @@ class AppState extends ChangeNotifier {
     final working = c.busy;
     c.close();
     chats.removeAt(i);
+    _links.remove(c);
+    _unseen.remove(c);
     final file = _chatFiles.remove(c);
     if (chats.isEmpty) _addChat('local', _newName());
     if (chat == c) chat = chats[i < chats.length ? i : i - 1];

@@ -413,7 +413,14 @@ void main() {
       expect(c.block, isNull);
       await c.send('fail 401 Please run /login');
       expect(notice(c).text, contains('sign in again'));
-      expect(c.block!.text, contains('not signed in'));
+      expect(c.block!.text, contains('sign-in to Claude has ended'));
+      expect(c.block!.copy, contains('auth login'));
+      await c.block!.onAction();
+      // As it is when the sign-in has run out.
+      await c.send('fail - Failed to authenticate: this login reached its time '
+          'limit. Run `claude auth login`');
+      expect(c.block!.copy, contains('auth login'));
+      expect(c.busy, isFalse);
       await c.block!.onAction();
       await c.send('hi');
       expect(lastText(c), 'You said hi');

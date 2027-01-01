@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import 'activity.dart';
 import 'background.dart';
 import 'images.dart';
 import 'memory.dart';
@@ -118,8 +119,14 @@ abstract class ChatSession extends ChangeNotifier {
   List<ChatItem> get items;
   bool get busy;
 
+  /// What it is doing, while it is busy.
+  final Activity work = Activity();
+
   /// Called after files may have changed on disk.
   VoidCallback? onFilesChanged;
+
+  /// What goes in the file of a saved chat, apart from pictures.
+  Map<String, dynamic> export() => const {};
 
   /// Shown while the chat is empty, and under the message box.
   String get hint;
@@ -166,6 +173,7 @@ abstract class ChatSession extends ChangeNotifier {
       Memory.askedFor(items.whereType<UserItem>().lastOrNull?.text ?? '');
 
   void answer(ToolItem item, Approval approval) {
+    work.seen();
     final a = item.approval;
     if (a != null && !a.isCompleted) a.complete(approval);
   }

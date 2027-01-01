@@ -6,13 +6,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../app_state.dart';
 import '../core/chat.dart';
+import '../core/chat_file.dart';
 import '../core/lm_client.dart';
+import '../core/workspace.dart';
 import 'chat.dart';
 import 'common.dart';
 import 'databases_dialog.dart';
 import 'editor.dart';
 import 'file_tree.dart';
 import 'memory_dialog.dart';
+import 'save_chat_dialog.dart';
 import 'settings_dialog.dart';
 import 'split.dart';
 import 'tab_strip.dart';
@@ -161,7 +164,47 @@ class _HomeState extends State<Home> {
 
   void _focusEditor() => setState(() => _focusRequest++);
 
-  void _openFile(String path) {
+  Future<void> _saveChat(ChatSession c) async {
+    var saved = state.savedAs(c);
+    if (saved != null && !saved.same) {
+      if (!await confirm(
+          context,
+          'Overwrite the newer file?',
+          '${saved.path} was changed after this chat was saved there. Saving '
+              'replaces that version with this chat.',
+          'Overwrite')) {
+        return;
+      }
+    }
+    if (!mounted) return;
+    final path = saved?.path ?? await askChatName(context, state, c);
+    // It may have gone on, or gone away, while the question was open.
+    if (path == null || !mounted || !state.chats.contains(c) || c.busy) return;
+    try {
+      final said = await state.saveChat(c, path);
+      if (mounted) showMessage(context, said);
+    } on ToolError catch (e) {
+      if (mounted) showMessage(context, e.message);
+    }
+  }
+
+  Future<void> _openChat(String path) async {
+    try {
+      await state.openChat(path);
+    } on ToolError catch (e) {
+      if (mounted &&
+          await confirm(context, 'This chat cannot be opened',
+              '$path\n\n${e.message}', 'Open as text') &&
+          mounted) {
+        _openText(path);
+      }
+    }
+  }
+
+  void _openFile(String path) =>
+      isChatPath(path) ? _openChat(path) : _openText(path);
+
+  void _openText(String path) {
     final error = state.openFile(path);
     showMessage(context, error);
     if (error == null) _focusEditor();
@@ -472,22 +515,33 @@ class _HomeState extends State<Home> {
           height: 36,
           child: Shade.panel(child: ListenableBuilder(
             listenable: Listenable.merge(state.chats),
-            builder: (context, _) => TabStrip<ChatSession>(
+            builder: (context, _) => Row(children: [
+              Expanded(child: TabStrip<ChatSession>(
               tabs: state.chats,
               active: state.chat,
               info: (_, c) => TabInfo(c.title,
                   name: c.title,
                   tooltip: '${c.title}'
                       '${c.kind == 'claude' ? ' (Claude)' : ' (local model)'}'
-                      '${c.waiting ? ' – needs your answer' : c.busy ? ' – working' : ''}',
+                      '${c.waiting ? ' – needs your answer' : c.busy ? ' – working' : state.finished(c) ? ' – finished' : ''}',
                   mark: c.waiting
                       ? Icons.front_hand_outlined
                       : c.busy
                           ? Icons.more_horiz
-                          : null),
+                          : state.finished(c)
+                              ? Icons.check_circle_outline
+                              : null),
               onSelect: state.selectChat,
               onClose: _closeChat,
-            ),
+              )),
+              if (state.chat case final c?)
+                IconButton(
+                    tooltip: 'Save chat',
+                    onPressed: c.busy || c.items.isEmpty
+                        ? null
+                        : () => _saveChat(c),
+                    icon: const Icon(Icons.save_outlined, size: 18)),
+            ]),
           )),
         ),
         const Divider(height: 1),
@@ -527,6 +581,7 @@ class _HomeState extends State<Home> {
               child:
                   Shade.panel(child: FileTree(state,
                       onOpen: _openFile,
+                      onOpenText: _openText,
                       onAddFolder: _addFolder,
                       onRemoveFolder: _removeFolder))),
           SplitHandle(

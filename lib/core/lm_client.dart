@@ -210,9 +210,26 @@ class LmClient {
     }
   }
 
+  /// Whether something still takes connections there.
+  Future<bool> _answers() async {
+    final u = Uri.parse(root);
+    try {
+      (await Socket.connect(u.host, u.port,
+              timeout: const Duration(seconds: 5)))
+          .destroy();
+      return true;
+    } on SocketException {
+      return false;
+    }
+  }
+
   /// Streams one reply. [onUpdate] runs after every chunk with the reply so
   /// far. Completing [cancel] stops the request, and the partial reply is
   /// returned with `finishReason` set to "cancelled".
+  ///
+  /// The server says nothing while it reads a long prompt. When nothing has come
+  /// for [watch], this looks whether it is still there, and says so with
+  /// [onQuiet]. It gives up when that fails three times in a row.
   Future<ChatResult> chat({
     required String model,
     required List<Map<String, dynamic>> messages,
@@ -221,10 +238,30 @@ class LmClient {
     String? reasoningEffort,
     required Future<void> cancel,
     void Function(ChatResult partial)? onUpdate,
+    void Function(bool connected)? onQuiet,
+    Duration watch = const Duration(seconds: 15),
   }) async {
     final client = _http();
     final result = ChatResult();
-    var cancelled = false;
+    var cancelled = false, lost = false, heard = true, looking = false;
+    var failed = 0;
+    final watcher = Timer.periodic(watch, (_) async {
+      if (heard) {
+        heard = false;
+        failed = 0;
+        return;
+      }
+      if (looking) return;
+      looking = true;
+      final there = await _answers();
+      looking = false;
+      if (heard || lost || cancelled) return;
+      onQuiet?.call(there);
+      failed = there ? 0 : failed + 1;
+      if (failed < 3) return;
+      lost = true;
+      client.close();
+    });
     unawaited(cancel.then((_) {
       cancelled = true;
       client.close();
@@ -246,6 +283,7 @@ class LmClient {
         resp = await client.send(req);
       } catch (e) {
         if (cancelled) return result..finishReason = 'cancelled';
+        if (lost) rethrow;
         throw _unreachable(e);
       }
       if (resp.statusCode != 200) {
@@ -259,6 +297,7 @@ class LmClient {
       var done = false;
       await for (final line in lines) {
         if (cancelled) break;
+        heard = true;
         if (!line.startsWith('data:')) continue;
         final data = line.substring(5).trim();
         if (data == '[DONE]') {
@@ -320,8 +359,10 @@ class LmClient {
       rethrow;
     } catch (e) {
       if (cancelled) return result..finishReason = 'cancelled';
-      throw LmException('The connection to LM Studio was lost.\n$e');
+      throw LmException('The connection to LM Studio was lost.\n'
+          '${lost ? 'Nothing answers at $root any more.' : e}');
     } finally {
+      watcher.cancel();
       client.close();
     }
   }

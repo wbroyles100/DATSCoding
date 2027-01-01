@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../core/activity.dart';
 import '../core/chat.dart';
 import '../core/db/db_tools.dart';
 import '../core/diff.dart';
@@ -23,28 +24,6 @@ class _ToolCardState extends State<ToolCard> {
   bool _open = false;
   List<DiffLine>? _diff;
   FileChange? _shown;
-
-  String get _title {
-    final i = widget.item;
-    if (i.title != null) return i.title!;
-    final path = i.args['path'] ?? '.';
-    return switch (i.name) {
-      'list_files' => 'List $path',
-      'read_file' => 'Read $path',
-      'search_text' => 'Search for "${i.args['query']}"',
-      'edit_file' => 'Edit $path',
-      'write_file' => i.change != null && i.change!.before == null
-          ? 'Create $path'
-          : 'Write $path',
-      'run_command' => 'Run ${i.args['command']}',
-      'list_databases' => 'List databases',
-      'describe_database' => 'Look at ${i.args['table'] ?? 'the tables'} in '
-          '${i.args['connection'] ?? 'the database'}',
-      'query_database' =>
-        queryTitle(i.args['connection'], '${i.args['sql']}'),
-      _ => i.name,
-    };
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -86,7 +65,7 @@ class _ToolCardState extends State<ToolCard> {
                 Icon(icon, size: 16, color: color),
                 const SizedBox(width: 8),
                 Expanded(
-                    child: Text(_title,
+                    child: Text(toolTitle(item),
                         maxLines:
                             open && item.kind != ToolKind.database ? 12 : 1,
                         overflow: TextOverflow.ellipsis,

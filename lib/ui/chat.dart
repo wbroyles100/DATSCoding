@@ -9,6 +9,7 @@ import '../core/claude_chat.dart';
 import '../core/clipboard.dart';
 import '../core/images.dart';
 import '../core/workspace.dart';
+import 'activity_line.dart';
 import 'common.dart';
 import 'database_picker.dart';
 import 'image_view.dart';
@@ -240,6 +241,7 @@ class ChatPaneState extends State<ChatPane> {
                 itemBuilder: (context, i) => _item(context, chat.items[i]),
               ),
       ),
+      if (chat.busy) ActivityLine(chat),
       // In a low window this part scrolls, instead of running out of it.
       ConstrainedBox(
         constraints: BoxConstraints(maxHeight: box.maxHeight * 0.85),
@@ -360,11 +362,6 @@ class ChatPaneState extends State<ChatPane> {
               children: [
                 if (item.reasoning.isNotEmpty) _Reasoning(item),
                 if (item.text.isNotEmpty) Markdown(item.text),
-                if (item.streaming &&
-                    item.text.isEmpty &&
-                    item.reasoning.isEmpty)
-                  Text('Waiting for the model…',
-                      style: TextStyle(color: scheme.outline)),
               ]),
         );
       case ToolItem():

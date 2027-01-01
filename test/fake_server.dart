@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -24,6 +25,9 @@ class FakeServer {
   }
 
   Future<void> close() => _server.close(force: true);
+
+  /// Takes no more connections, but keeps the ones that are there.
+  Future<void> leave() async => unawaited(_server.close());
 
   static Map<String, dynamic> text(String t) => {
         'choices': [

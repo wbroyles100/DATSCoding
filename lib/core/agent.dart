@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
+import 'activity.dart';
 import 'background.dart';
 import 'build_commands.dart';
 import 'chat.dart';
@@ -190,6 +191,7 @@ class Agent extends ChatSession {
   void stop() {
     if (!busy || _cancel.isCompleted) return;
     _cancel.complete();
+    work.now('Stopping');
     declineAll();
   }
 
@@ -235,6 +237,7 @@ class Agent extends ChatSession {
 
   Future<void> _run() async {
     busy = true;
+    work.begin('Reading your message');
     _cancel = Completer<void>();
     notifyListeners();
     try {
@@ -286,6 +289,7 @@ class Agent extends ChatSession {
           error: true, canContinue: true));
     } finally {
       busy = false;
+      work.end();
       _save();
       notifyListeners();
     }
@@ -294,7 +298,35 @@ class Agent extends ChatSession {
   Future<ChatResult> _ask() async {
     final item = AssistantItem();
     items.add(item);
+    final reading = model()?.loaded == false
+        ? 'Waiting for the model, which was not loaded'
+        : history.last['role'] == 'tool'
+            ? 'Reading the result'
+            : 'Reading your message';
+    work.now(reading);
     notifyListeners();
+    var looked = DateTime(0);
+
+    /// The newest part of the reply says what the model is at.
+    void tell(ChatResult r) {
+      work.seen();
+      final now = DateTime.now();
+      if (_cancel.isCompleted || now.difference(looked).inMilliseconds < 250) {
+        return;
+      }
+      if (r.toolCalls.lastOrNull case final call?) {
+        final (doing, amount) = writing(call.name, call.arguments, (p) => p);
+        work.now(doing, amount: amount);
+      } else if (item.text.trim().isNotEmpty) {
+        work.now('Writing the answer');
+      } else if (item.reasoning.isNotEmpty) {
+        work.now('Thinking');
+      } else {
+        return;
+      }
+      looked = now;
+    }
+
     void show(ChatResult r) {
       final (inline, text) = splitThinking(r.content);
       item.text = text;
@@ -328,8 +360,11 @@ class Agent extends ChatSession {
                 ? effort
                 : null,
         cancel: _cancel.future,
+        onQuiet: (there) =>
+            work.alive = there ? 'still connected' : 'no connection',
         onUpdate: (r) {
           show(r);
+          tell(r);
           final now = DateTime.now();
           if (now.difference(_lastPaint).inMilliseconds >= 60) {
             _lastPaint = now;
@@ -396,6 +431,7 @@ class Agent extends ChatSession {
     }
     final item = ToolItem(call.name, args);
     items.add(item);
+    work.now(toolDoing(item));
     notifyListeners();
     try {
       item.result = await _perform(item);
@@ -492,18 +528,22 @@ class Agent extends ChatSession {
             item.note = await settings.addBuildCommand(item.listLine!);
           }
         }
+        // Its end would be known at once.
+        work.now(toolDoing(item), alive: 'still running');
         if (start) {
           final c = await background.start(command, folder);
           return c.read(const Duration(seconds: 5), _cancel.future);
         }
         final out = await runCommand(command, folder,
             timeout: timeLimit(command, settings.buildMinutes),
-            cancel: _cancel.future);
+            cancel: _cancel.future,
+            onOutput: work.output);
         onFilesChanged?.call();
         return out;
       case 'read_output':
         final c = background.find(intArg(a, 'id'));
         item.title = 'Read the output of ${c.command}';
+        work.now(toolDoing(item));
         final out = await c.read(
             Duration(seconds: (intArg(a, 'wait_seconds') ?? 5).clamp(0, 60)),
             _cancel.future);
@@ -567,6 +607,7 @@ class Agent extends ChatSession {
     notifyListeners();
     final result = await item.approval!.future;
     item.status = ToolStatus.running;
+    if (!_cancel.isCompleted) work.now(toolDoing(item));
     notifyListeners();
     return result;
   }
@@ -626,6 +667,10 @@ class Agent extends ChatSession {
     }
     return b.toString();
   }
+
+  @override
+  Map<String, dynamic> export() =>
+      {'model': model()?.id ?? settings.model, 'messages': history};
 
   void _save() {
     final f = saveFile;

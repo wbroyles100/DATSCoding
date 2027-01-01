@@ -7,6 +7,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dats_coding/app_state.dart' hide Link;
+import 'package:dats_coding/core/activity.dart';
+import 'package:dats_coding/core/agent.dart' show Agent;
 import 'package:dats_coding/core/background.dart';
 import 'package:dats_coding/core/chat.dart';
 import 'package:dats_coding/core/claude_chat.dart';
@@ -15,6 +17,7 @@ import 'package:dats_coding/core/images.dart';
 import 'package:dats_coding/core/settings.dart';
 import 'package:dats_coding/main.dart';
 import 'package:dats_coding/ui/about_dialog.dart';
+import 'package:dats_coding/ui/activity_line.dart';
 import 'package:dats_coding/ui/image_view.dart';
 import 'package:dats_coding/ui/markdown.dart';
 import 'package:material_ui/material_ui.dart';
@@ -199,6 +202,161 @@ void main() {
     await settle(t);
     expect(find.textContaining('is not there any more'), findsOne);
     expect(find.text('pubspec.yaml'), findsNothing);
+  });
+
+  testWidgets('the line of a working chat fits in every window', (t) async {
+    final c = state.chat! as Agent;
+    c.items.addAll([
+      UserItem('Build it'),
+      for (var i = 0; i < 30; i++)
+        AssistantItem()
+          ..text = 'Answer $i'
+          ..streaming = false,
+    ]);
+    var now = DateTime(2027);
+    Activity.clock = () => now;
+    addTearDown(() => Activity.clock = DateTime.now);
+    await show(t);
+    c
+      ..busy = true
+      ..work.begin('Running flutter build apk --release --target-platform '
+          'android-arm64 --obfuscate --split-debug-info=build/symbols')
+      ..work.output('Running Gradle task assembleRelease...')
+      ..notifyListeners();
+    await t.pump();
+    await t.pump();
+    // What was last said stays in view.
+    expect(find.text('Answer 29').hitTestable(), findsOne);
+    final place = t.getTopLeft(find.text('Answer 29'));
+    now = now.add(const Duration(seconds: 20));
+    await t.pump(const Duration(milliseconds: 400));
+    expect(find.textContaining('0:20'), findsOne);
+    expect(t.getTopLeft(find.text('Answer 29')), place);
+    await shot(t, 'work_dark');
+    now = now.add(const Duration(seconds: 75));
+    c.work.alive = 'still running';
+    await settings.set('dark', false);
+    await t.pump(const Duration(milliseconds: 400));
+    await t.pumpAndSettle();
+    expect(find.textContaining('No news for 1:35, still running'), findsOne);
+    await shot(t, 'work_light');
+    t.view.physicalSize = const Size(560, 420);
+    await t.pump(const Duration(milliseconds: 400));
+    await t.pumpAndSettle();
+    await shot(t, 'work_narrow');
+    c
+      ..busy = false
+      ..work.end()
+      ..notifyListeners();
+    await t.pumpAndSettle();
+    expect(find.byType(ActivityLine), findsNothing);
+  });
+
+  testWidgets('a chat is saved with one button and opened with a click',
+      (t) async {
+    await show(t);
+    final save = find.widgetWithIcon(IconButton, Icons.save_outlined);
+    VoidCallback? press() => t.widget<IconButton>(save).onPressed;
+    expect(press(), isNull);
+
+    final c = state.chat! as Agent;
+    c.items.addAll([
+      UserItem('Fix: the start page?'),
+      AssistantItem()
+        ..text = 'Done.'
+        ..streaming = false,
+    ]);
+    c.history.addAll([
+      {'role': 'user', 'content': 'Fix: the start page?'},
+      {'role': 'assistant', 'content': 'Done.'},
+    ]);
+    c
+      ..busy = true
+      ..notifyListeners();
+    await t.pump();
+    expect(press(), isNull);
+    c
+      ..busy = false
+      ..notifyListeners();
+    await t.pumpAndSettle();
+
+    final box = find.descendant(
+        of: find.byType(AlertDialog), matching: find.byType(TextField));
+    await t.tap(save);
+    await t.pumpAndSettle();
+    expect(t.widget<TextField>(box).controller!.text, 'Fix the start page.chat');
+    expect(find.textContaining('holds everything in the chat'), findsOne);
+    await shot(t, 'save_chat');
+    for (final (name, problem) in [
+      ('', 'Enter a name.'),
+      ('a/b', 'cannot have any of these'),
+      ('con', 'keeps the name'),
+    ]) {
+      await t.enterText(box, name);
+      await t.tap(find.text('Save'));
+      await t.pumpAndSettle();
+      expect(find.textContaining(problem), findsOne, reason: name);
+    }
+    // Another file is not replaced without a question.
+    disk('a.chat').writeAsStringSync('other');
+    await t.enterText(box, 'A');
+    await t.tap(find.text('Save'));
+    await t.pumpAndSettle();
+    expect(find.text('Replace the file?'), findsOne);
+    await t.tap(find.text('Cancel').last);
+    await t.pumpAndSettle();
+    expect(disk('a.chat').readAsStringSync(), 'other');
+    await t.enterText(box, 'mine');
+    await t.tap(find.text('Save'));
+    await settle(t, () => find.textContaining('Saved as').evaluate().isNotEmpty);
+    expect(find.textContaining('"*.chat" was added to .gitignore'), findsOne);
+    expect(find.text('mine.chat'), findsOne);
+    await shot(t, 'saved_chat');
+
+    // Again: no question, unless the file is another one by now.
+    await t.tap(save);
+    await settle(t, () => find.text('Saved as mine.chat.').evaluate().isNotEmpty);
+    expect(box, findsNothing);
+    final good = disk('mine.chat').readAsStringSync();
+    disk('mine.chat').writeAsStringSync('$good ');
+    await t.tap(save);
+    await t.pumpAndSettle();
+    expect(find.text('Overwrite the newer file?'), findsOne);
+    await t.tap(find.text('Cancel'));
+    await t.pumpAndSettle();
+    expect(disk('mine.chat').readAsStringSync(), '$good ');
+
+    // A click opens it in a tab of its own, and the next one goes there.
+    final tabs = state.chats.length;
+    await t.tap(find.text('mine.chat'));
+    await settle(t, () => state.chats.length > tabs);
+    expect(state.chat, isNot(same(c)));
+    expect(state.chat!.title, 'Fix: the start page?');
+    expect(state.files, isEmpty);
+    await shot(t, 'opened_chat');
+    state.selectChat(c);
+    await t.pumpAndSettle();
+    await t.tap(find.text('mine.chat'));
+    await settle(t);
+    expect(state.chats, hasLength(tabs + 1));
+    expect(state.chat, isNot(same(c)));
+
+    // One that is no chat can be looked at as text.
+    await t.tap(find.text('a.chat'));
+    await settle(t, () => find.byType(AlertDialog).evaluate().isNotEmpty);
+    expect(find.textContaining('damaged, or not a chat'), findsOne);
+    await shot(t, 'bad_chat');
+    await t.tap(find.text('Open as text'));
+    await t.pumpAndSettle();
+    expect(state.file!.text, 'other');
+    await t.tapAt(t.getCenter(find.text('mine.chat')), buttons: kSecondaryButton);
+    await t.pumpAndSettle();
+    await t.tap(find.text('Open as text'));
+    await t.pumpAndSettle();
+    expect(state.file!.path, 'mine.chat');
+    await t.tapAt(t.getCenter(find.text('pubspec.yaml')), buttons: kSecondaryButton);
+    await t.pumpAndSettle();
+    expect(find.text('Open as text'), findsNothing);
   });
 
   testWidgets('a right-click makes a subfolder', (t) async {

@@ -27,12 +27,29 @@ Keep your projects in git, so that you can always go back.
 
 **New chat** opens a tab with a **Local model** or **Claude**. Several chats can
 work at the same time in the same folder. Dots on a tab mean that the chat is
-working, and a hand means that it waits for your answer. The tabs come back when
-you open the folder again. Closing a tab removes the chat from the app.
+working, a hand that it waits for your answer, and a check mark that it finished
+while you were elsewhere. The tabs come back when you open the folder again. Closing
+a tab removes the chat from the app.
+
+While a chat works, the line above the message box says what it is doing and for how
+long. When nothing has come for 30 seconds, it says that too, and whether LM Studio,
+Claude Code, or the command is still there.
 
 **Images:** paste them, drop them on the window, or use the button in the message
 box. That works in Claude chats, and in local ones if LM Studio says that the
 model has vision. Large ones are made smaller first. A message can have 10.
+
+**Save chat**, at the right end of the tabs, puts the chat in the project folder as
+a `.chat` file, with its images. After the first time, it updates that file. Click a
+`.chat` file in the list to open it in a new tab and carry on:
+
+- A local model gets the earlier messages again, as far as they fit.
+- Claude goes on with a copy of its conversation, if Claude Code still has it on this
+  PC for this folder. Otherwise it gets the earlier messages as text.
+- What you allowed does not come back: the chat asks first again.
+
+The file holds everything in the chat, also file contents and query results. The app
+adds `*.chat` to the project's `.gitignore`, so that git leaves these files out.
 
 ### Local model
 
@@ -212,7 +229,8 @@ changes keeps yours, and the app warns you before saving over the newer file.
 - **Images:** PNG, JPEG, GIF, WebP, BMP, and ICO files up to 40 MB are shown.
   Ctrl+wheel zooms, and dragging moves.
 
-Right-click in the list for **New subfolder…** and **Open in File Explorer**.
+Right-click in the list for **New subfolder…** and **Open in File Explorer**, and
+on a `.chat` file also for **Open as text**.
 
 Drag the lines between the file list, chat, and editor to resize them.
 Double-click a line to reset it.
@@ -326,11 +344,14 @@ For a new version, raise `version` in `pubspec.yaml` and add an entry to
   the start, and the open folder, chats, and files
 - [`lib/core`](lib/core): everything without a window
   - `agent.dart`, `lm_client.dart`, `tools.dart`: local chats
+  - `activity.dart`: what a chat is doing while it works
   - `claude_chat.dart`, `claude_program.dart`: Claude chats
   - `workspace.dart`: access to the project's folders
   - `command.dart`, `background.dart`, `build_commands.dart`: running commands, ones
     that keep running, and the command list
   - `images.dart`, `clipboard.dart`: images in chats
+  - `chat_file.dart`, `git_ignore.dart`: saved chats (the first one describes the
+    file), and keeping them out of git
   - `explorer.dart`: opens File Explorer
   - `memory.dart`, `settings.dart`, `settings_file.dart`: memory and settings
   - `old_data.dart`: brings the data over from the old name

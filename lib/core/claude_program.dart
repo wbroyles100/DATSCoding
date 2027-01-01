@@ -131,6 +131,19 @@ class ClaudeProgram {
     return ProcessResult(proc.pid, code, await out, await err);
   }
 
+  /// Whether Claude Code keeps this conversation for this very folder. It would
+  /// also go on with one of another folder, whose files it then has in mind.
+  bool keeps(String session, String folder, {Map<String, String>? env}) {
+    env ??= environment();
+    final home = env[_windows ? 'USERPROFILE' : 'HOME'];
+    final config = env['CLAUDE_CONFIG_DIR'] ??
+        (home == null ? null : p.join(home, '.claude'));
+    return config != null &&
+        File(p.join(config, 'projects',
+                folder.replaceAll(RegExp('[^a-zA-Z0-9]'), '-'), '$session.jsonl'))
+            .existsSync();
+  }
+
   /// For the user to paste into PowerShell.
   String command(String args) =>
       prefix.isNotEmpty ? 'claude $args' : '& "$exe" $args';
